@@ -197,6 +197,14 @@ gaining a Reverb connection (coming soon): browse Discover, search and send a bo
 - Only a hash of each access key is stored. Revoke a key in Settings and it stops working at once.
 - "Delete" in the library file actions permanently deletes files from your library.
 
+## Support
+
+If Reverb is useful to you, you can buy me a coffee.
+
+<a href="https://buymeacoffee.com/rusty4" target="_blank">
+  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="50">
+</a>
+
 ## Third-party tools
 
 Reverb's own code is MIT licensed. It runs these separate programs, which are installed alongside it (by the Docker
