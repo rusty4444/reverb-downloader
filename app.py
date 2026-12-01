@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.4.3"
+APP_VERSION = "0.4.4"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -4947,7 +4947,25 @@ def find_book_record(source, id):
     fn = getters.get(str(source or ""))
     if not fn:
         raise LibraryError("Unknown source")
-    return fn(id)
+    b = fn(id)
+    if isinstance(b, dict):
+        b["synopsis"] = book_synopsis(b)
+    return b
+
+
+# Catalogues whose "description" is the publisher's or reader's blurb. Torrent and IRC records only carry
+# technical lines there (seeders, size, file names), which are not a synopsis.
+_SYNOPSIS_SOURCES = {"fullaudiobooks", "goldenaudiobooks", "librivox", "audioblive"}
+
+
+def book_synopsis(b):
+    """The book's synopsis as plain text, or "" when the catalogue has none."""
+    if str(b.get("source") or "") not in _SYNOPSIS_SOURCES:
+        return ""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", str(b.get("description") or "")))
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\s*\n\s*", "\n", text).strip()
+    return text[:1500] if len(text) >= 20 else ""
 
 
 _SOURCE_LABELS = {
