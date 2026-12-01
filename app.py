@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.4.4"
+APP_VERSION = "0.4.5"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -1216,8 +1216,25 @@ def get_goldenaudiobooks_book(id):
         "chapter_urls": chapter_urls,
         "language": "English",
         "category": "",
-        "description": html.unescape(re.sub(r"<[^>]+>", "", content))[:800],
+        "description": _prose_text(content)[:1500],
     }
+
+
+def _prose_text(content_html):
+    """Readable paragraphs from a catalogue page: no tags, no link-only lines, no "Title Audiobook Online" headers."""
+    text = html.unescape(re.sub(r"<(?:br|/p|/div|/h\d|/li)[^>]*>", "\n", content_html or "", flags=re.I))
+    text = re.sub(r"<[^>]+>", " ", text)
+    keep = []
+    for line in text.split("\n"):
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or re.match(r"^(?:https?://|www\.)\S+$", line):
+            continue
+        if len(line) < 140 and re.search(r"audio ?book", line, re.I):
+            continue
+        if len(line) < 25:
+            continue
+        keep.append(line)
+    return "\n".join(keep)
 
 
 # ---------------------------------------------------------------------------
@@ -4965,6 +4982,7 @@ def book_synopsis(b):
     text = html.unescape(re.sub(r"<[^>]+>", " ", str(b.get("description") or "")))
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
     text = re.sub(r"\s*\n\s*", "\n", text).strip()
+    text = re.sub(r"^(?:Publisher'?s Summary|Summary|Description)\s*[:\n]?\s*", "", text, flags=re.I)
     return text[:1500] if len(text) >= 20 else ""
 
 
