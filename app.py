@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -4687,6 +4687,22 @@ def _owned_norm(text):
     return re.sub(r"^(?:the|a|an)\s+", "", t)
 
 
+_OWNED_ALT_TITLE = re.compile(r"\s*[;,:]?\s+or,?\s+(?=(?:the|a|an)\b)", re.I)
+
+
+def _owned_main_title(text):
+    """"Moby-Dick; or, The Whale" -> "Moby-Dick": the part before an old-style alternative title."""
+    return _OWNED_ALT_TITLE.split(str(text or ""), maxsplit=1)[0]
+
+
+def _owned_add_aliases(titles, raw_titles=None):
+    """Also file a library book under its main title when it carries an "or, The ..." alternative."""
+    for raw, key in list((raw_titles or {}).items()):
+        main = _owned_norm(_owned_main_title(raw))
+        if main and main != key and main not in titles:
+            titles[main] = titles[key]
+
+
 def _owned_author_tokens(text):
     return {w for w in _owned_norm(text).split() if len(w) >= 3 and w not in _OWNED_NO_AUTHOR}
 
@@ -4723,16 +4739,20 @@ def owned_index(refresh=False):
                 return None
             res = _abs_request(cfg, "GET", f"/api/libraries/{lib_id}/items?limit=0&minified=1", timeout=60)
             titles = {}
+            raw_titles = {}
             for item in res.get("results") or []:
                 meta = ((item.get("media") or {}).get("metadata")) or {}
                 title = _owned_norm(meta.get("title"))
                 if not title:
                     continue
+                raw_titles[str(meta.get("title"))] = title
                 entry = titles.setdefault(title, {"authors": set(), "surnames": set(), "series": set()})
                 entry["authors"].update(_owned_author_tokens(meta.get("authorName")))
                 entry["surnames"].update(_owned_surnames(meta.get("authorName")))
                 entry["series"].update(w for w in _owned_norm(meta.get("seriesName")).split() if not w.isdigit())
-            index = {"titles": titles, "count": len(titles)}
+            count = len(titles)
+            _owned_add_aliases(titles, raw_titles)
+            index = {"titles": titles, "count": count}
             c.update(at=time.time(), key=key, index=index)
             return index
         except Exception as e:
@@ -4759,7 +4779,9 @@ def is_owned(book, index):
     raw_author = str(book.get("author") or "")
     authors = _owned_author_tokens(raw_author)
     surnames = _owned_surnames(raw_author)
-    variants = [raw_title, raw_title.split(" - ")[0], raw_title.split(":")[0]]
+    variants = [raw_title, raw_title.split(" - ")[0], raw_title.split(":")[0], _owned_main_title(raw_title),
+                # "Title 1" / "Title, 2": a bare volume number after the title.
+                re.sub(r"[\s,#]+\d{1,2}\s*$", "", raw_title)]
     if raw_author and raw_title.lower().rstrip().endswith(raw_author.lower().strip()):
         variants.append(raw_title[: len(raw_title.rstrip()) - len(raw_author.strip())])
     seen = set()
