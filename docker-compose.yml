@@ -1,0 +1,20 @@
+# Reverb: self-hosted audiobook search, download and convert
+#
+#   docker compose up -d --build
+#   then open http://<this machine>:8788
+#
+# Point the first volume at the SAME folder your Audiobookshelf library uses.
+name: reverb
+services:
+  reverb:
+    build: .
+    container_name: reverb
+    restart: unless-stopped
+    environment:
+      - PORT=8788
+      - TZ=Etc/UTC
+    ports:
+      - "8788:8788"
+    volumes:
+      - ./audiobooks:/data/audiobooks   # your audiobook library (books are saved as Author/Title/)
+      - ./config:/data/config           # settings, queue history, temporary files

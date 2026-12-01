@@ -1,0 +1,8 @@
+.git
+.reverb
+library
+audiobooks
+config
+docs
+__pycache__
+*.md

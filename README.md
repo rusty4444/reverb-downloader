@@ -1,0 +1,212 @@
+<p align="center"><img src="static/logo.svg" alt="Reverb" width="96"></p>
+
+# Reverb
+
+Self-hosted audiobook search, download and convert. Reverb finds a book in the catalogues you switch on, downloads it,
+converts it to a chaptered M4B and files it as `Author/Title/` in the folder your
+[Audiobookshelf](https://www.audiobookshelf.org/) library watches. One small Python file, no database server, no account.
+
+![Discover](docs/screenshots/discover.png)
+
+> [!IMPORTANT]
+> **Reverb hosts no files and comes with no content.** It is a search and download tool that talks to third-party
+> catalogues which you choose to switch on. You are responsible for what you download with it. **Only download books you
+> have the right to download**, such as public-domain recordings or books you are licensed to copy, and follow the law
+> where you live. A new install searches [LibriVox](https://librivox.org/) (public-domain recordings) only.
+> The software is provided "as is", **without warranty of any kind**; see [Licence](#licence).
+
+## Features
+
+- **Discover.** Popular, trending and new books and genre shelves from the catalogues you have switched on.
+- **Search** across every enabled catalogue at once, with size, running time and (for torrents) seeders and leechers.
+- **Download queue** with live progress, retry, and a built-in torrent client (aria2) that never seeds.
+- **Converts to M4B** with chapters, cover art and title/author tags, or keeps MP3 if you prefer.
+- **Tidy library.** Books are saved as `Author/Title/`. A download that turns out to hold several books is split into one folder per book.
+- **Audiobookshelf integration** (optional). Finished books are picked up and matched automatically, books you already own are left out of Discover, and search results you already have are marked "In your library".
+- **Library file actions.** Rename and move a book's folder, split a collection, or delete a book.
+- **Access keys and an app API**, so a phone app can use your server. [Yarn](https://samrusselltech.net/apps/yarn/) support is coming soon.
+- **Works behind a filtering DNS.** Falls back to DNS-over-HTTPS when a catalogue's address is blocked locally.
+
+| Search | Downloads |
+| --- | --- |
+| ![Search](docs/screenshots/search.png) | ![Downloads](docs/screenshots/downloads.png) |
+
+<details>
+<summary>Settings</summary>
+
+![Settings](docs/screenshots/settings.png)
+
+</details>
+
+## Quick start with Docker
+
+Docker is the tested way to run Reverb. You need Docker with the Compose plugin.
+
+```sh
+git clone https://github.com/rusty4444/reverb-downloader.git
+cd reverb-downloader
+```
+
+Edit `docker-compose.yml` so the first volume points at your audiobook folder (the **same** folder your Audiobookshelf
+library uses), then:
+
+```sh
+docker compose up -d --build
+```
+
+Open `http://<your-server>:8788`. Settings and queue history live in the `config` volume.
+
+To update: `git pull && docker compose up -d --build`.
+
+<details>
+<summary>Without Compose</summary>
+
+```sh
+docker build -t reverb .
+docker run -d --name reverb --restart unless-stopped -p 8788:8788 \
+  -v /path/to/audiobooks:/data/audiobooks \
+  -v /path/to/reverb-config:/data/config \
+  reverb
+```
+
+</details>
+
+## Linux (without Docker)
+
+Reverb needs Python 3.9 or newer and three command-line tools: `ffmpeg` (with `ffprobe`), `aria2c` and, for rar/7z
+archives, `unar`. It uses only the Python standard library, so there is nothing to `pip install`.
+
+```sh
+# Debian / Ubuntu
+sudo apt install python3 ffmpeg aria2 unar
+# Fedora
+sudo dnf install python3 ffmpeg aria2 unar
+
+git clone https://github.com/rusty4444/reverb-downloader.git
+cd reverb-downloader
+REVERB_LIBRARY=/srv/audiobooks REVERB_CONFIG_DIR=/var/lib/reverb python3 app.py
+```
+
+To start it at boot, a minimal systemd unit (`/etc/systemd/system/reverb.service`):
+
+```ini
+[Unit]
+Description=Reverb audiobook downloader
+After=network-online.target
+
+[Service]
+User=reverb
+WorkingDirectory=/opt/reverb-downloader
+Environment=REVERB_LIBRARY=/srv/audiobooks
+Environment=REVERB_CONFIG_DIR=/var/lib/reverb
+ExecStart=/usr/bin/python3 /opt/reverb-downloader/app.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now reverb
+```
+
+The same steps work on macOS with `brew install python ffmpeg aria2 unar`.
+
+## Windows
+
+The simplest route on Windows is **Docker Desktop**: install it, then follow [Quick start with Docker](#quick-start-with-docker)
+from PowerShell, using a Windows path for the library, for example `C:/Audiobooks:/data/audiobooks`.
+
+To run it directly instead, install the tools with `winget` and start it from PowerShell:
+
+```powershell
+winget install Python.Python.3.12
+winget install Gyan.FFmpeg
+winget install aria2.aria2
+
+git clone https://github.com/rusty4444/reverb-downloader.git
+cd reverb-downloader
+$env:REVERB_LIBRARY = "C:\Audiobooks"
+$env:REVERB_CONFIG_DIR = "$env:LOCALAPPDATA\Reverb"
+python app.py
+```
+
+Open a new PowerShell window after installing so `ffmpeg` and `aria2c` are on your `PATH`. `unar` is optional and only
+needed for rar/7z archives. Running directly on Windows is less tested than Docker; please open an issue if something
+does not work.
+
+## Setting up
+
+Everything is in **Settings** in the web page.
+
+1. **Library folder.** Where books are saved. It should be the folder Audiobookshelf watches.
+2. **Format.** M4B with chapters (default) or MP3.
+3. **Sources.** The catalogues Reverb searches. Only LibriVox is on to begin with.
+4. **Audiobookshelf** (optional). Enter your server address and an API token, then press **Test connection**.
+   In Audiobookshelf the token is under *Settings → Users → your user*. With this set, Reverb asks Audiobookshelf to
+   pick up and match each finished book, hides books you already own from Discover and marks them in search.
+   The token is stored on your server and is never sent back to the browser.
+5. **Access keys** (optional). Create a key for each app that should use the server. A key is shown once.
+
+### Catalogues
+
+| Catalogue | Default | What it is |
+| --- | --- | --- |
+| LibriVox | On | Volunteer recordings of public-domain books, via the Internet Archive |
+| Full Audiobooks, Golden Audiobooks | Off | Third-party streaming catalogues |
+| Knaben, LimeTorrents, AudioBook Bay, The Pirate Bay | Off | Third-party torrent indexes. Downloads use the built-in aria2 client and are never seeded |
+| IRC | Off | An IRC book channel of your choice (server, channel and nickname are yours to set) |
+
+Reverb does not operate, mirror or endorse any of these services and has no control over what they list. Whether a
+particular book may be downloaded depends on the book and on where you live. Check before you switch a catalogue on, and
+see the notice at the top of this page.
+
+### Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8788` | Port to listen on |
+| `REVERB_HOST` | `0.0.0.0` | Address to bind. Use `127.0.0.1` to keep it to the local machine |
+| `REVERB_LIBRARY` | `./library` (`/data/audiobooks` in Docker) | Default library folder |
+| `REVERB_CONFIG_DIR` | `./.reverb` (`/data/config` in Docker) | Database, cover cache and temporary files |
+| `REVERB_ENCODE_WORKERS` | CPU count minus two, between 2 and 8 | Parallel ffmpeg encoders used when converting |
+
+## Using it from an app
+
+Apps talk to `/api/client/…` and must send an access key (`Authorization: Bearer rvb_…`). An app key can search,
+queue downloads, read the queue and use the library file actions; it cannot read or change settings or manage keys.
+
+| Call | Purpose |
+| --- | --- |
+| `GET /api/client/info` | Server name, version, library folder, enabled catalogues |
+| `GET /api/client/search?q=&source=` | Search (`source=all` or a catalogue id) |
+| `GET /api/client/discover?view=overview\|popular\|new\|trending\|genre&genre=` | Discover shelves |
+| `POST /api/client/downloads` `{source, source_id, format?}` | Queue a search result |
+| `GET /api/client/downloads` | The queue, with status and progress |
+| `GET /api/client/library`, `POST /api/client/library/rename\|split\|delete` | Books on the server and file actions |
+
+[Yarn](https://samrusselltech.net/apps/yarn/), an audiobook player for Audiobookshelf, local files and LibriVox, is
+gaining a Reverb connection (coming soon): browse Discover, search and send a book to your server from your phone.
+
+## Security
+
+- Reverb is meant for your home network. **Do not expose it directly to the internet.** Put it behind a VPN or an
+  authenticating reverse proxy if you need it away from home.
+- Out of the box the web page needs no login, so anyone on your network can use it. Turn on
+  **Settings → Access keys → Require an access key for this web page too** to require a key for everything.
+- Only a hash of each access key is stored. Revoke a key in Settings and it stops working at once.
+- "Delete" in the library file actions permanently deletes files from your library.
+
+## Third-party tools
+
+Reverb's own code is MIT licensed. It runs these separate programs, which are installed alongside it (by the Docker
+image or by you) and keep their own licences: [FFmpeg](https://ffmpeg.org/) (LGPL/GPL depending on the build),
+[aria2](https://aria2.github.io/) (GPL-2.0-or-later) and [unar](https://theunarchiver.com/command-line) (LGPL-2.1).
+
+## Licence
+
+[MIT](LICENSE) © 2026 Sam Russell.
+
+The software is provided "as is", without warranty of any kind, express or implied. The authors are not liable for any
+claim, damages or other liability arising from its use. Reverb hosts no files; you are solely responsible for the
+content you download with it and for complying with the copyright and other laws that apply to you.
