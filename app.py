@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -584,9 +584,19 @@ def split_author_title(title):
 html_unescape = html.unescape
 
 def http_get(url, timeout=TIMEOUT):
-    req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.read(), dict(r.headers)
+    # One retry on connection-level errors (transient "Network is unreachable",
+    # resets, DNS blips); HTTP errors are real answers and are not retried.
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=HTTP_HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read(), dict(r.headers)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError):
+            if attempt:
+                raise
+            time.sleep(2)
 
 
 def http_get_json(url, timeout=TIMEOUT):
@@ -2704,7 +2714,12 @@ def _download_indexer(d):
 # Native torrent providers: AudioBook Bay + The Pirate Bay
 # (self-contained; no external proxy required)
 # ---------------------------------------------------------------------------
-_ABB_SITE = "https://audiobookbay.lu"
+# AudioBook Bay moves domains (audiobookbay.lu went NXDOMAIN late 2026). Mirrors
+# are tried in order; the first one that answers with a real ABB page becomes
+# _ABB_SITE for later requests. .is/.fi serve plain HTTP (their HTTPS cert is
+# broken and redirects to http anyway).
+_ABB_MIRRORS = ("http://audiobookbay.is", "http://audiobookbay.fi", "https://audiobookbay.lu")
+_ABB_SITE = _ABB_MIRRORS[0]
 _ABB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 _abb_cache = {}           # slug -> record
@@ -2750,20 +2765,41 @@ def _abb_reveal_html(content):
 
 
 def _abb_fetch_html(url, timeout=30):
+    """Fetch an ABB page, failing over across _ABB_MIRRORS. `url` may be a
+    path or a full URL on any (old or current) ABB host."""
+    global _ABB_SITE
+    u = urllib.parse.urlsplit(url)
+    path = (u.path or "/") + ("?" + u.query if u.query else "")
+    if u.hostname and "audiobookbay" not in u.hostname:
+        sites = [""]  # not an ABB host: fetch as-is
+        path = url
+    else:
+        sites = [_ABB_SITE] + [s for s in _ABB_MIRRORS if s != _ABB_SITE]
     last_err = None
-    for attempt in range(2):
-        try:
-            req = urllib.request.Request(url, headers={**HTTP_HEADERS, "User-Agent": _ABB_UA})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = r.read()
-            if len(data) > 3_500_000:
-                raise RuntimeError("AudioBook Bay page too large")
-            return data.decode("utf-8", "replace")
-        except Exception as e:
-            last_err = e
-            if attempt == 0:
-                time.sleep(2)
-    raise last_err
+    for site in sites:
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(site + path, headers={**HTTP_HEADERS, "User-Agent": _ABB_UA})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    data = r.read()
+                if len(data) > 3_500_000:
+                    raise RuntimeError("AudioBook Bay page too large")
+                text = data.decode("utf-8", "replace")
+                if site and "audiobookbay" not in text.lower():
+                    raise RuntimeError("%s did not return an AudioBook Bay page" % site)
+                if site:
+                    _ABB_SITE = site
+                return text
+            except urllib.error.HTTPError as e:
+                last_err = e
+                break  # server answered; try the next mirror
+            except Exception as e:
+                last_err = e
+                if attempt == 0 and not isinstance(e, RuntimeError):
+                    time.sleep(2)
+                    continue
+                break
+    raise last_err or RuntimeError("AudioBook Bay unreachable")
 
 
 def _abb_split_title_author(name):
@@ -2815,7 +2851,7 @@ def _abb_parse_posts(html):
             if src.startswith("//"):
                 src = "https:" + src
             elif src.startswith("/"):
-                src = "https://audiobookbay.lu" + src
+                src = _ABB_SITE + src
             if src.startswith("http"):
                 post["cover"] = src
         m_lang = re.search(r"Language:\s*([^<]+)", chunk, re.I)
@@ -2833,13 +2869,12 @@ def _abb_parse_posts(html):
 
 
 def search_audiobookbay(q, limit=20):
-    """Search AudioBook Bay (audiobookbay.lu) directly, decoding any base64
+    """Search AudioBook Bay (see _ABB_MIRRORS) directly, decoding any base64
     display-hidden rows in-app (the reveal work, contained)."""
     q_strip = (q or "").strip()
     if not q_strip:
         return []
-    url = "%s/?s=%s" % (_ABB_SITE, urllib.parse.quote(q_strip))
-    html = _abb_fetch_html(url)
+    html = _abb_fetch_html("/?s=%s" % urllib.parse.quote(q_strip))
     html = _abb_reveal_html(html)
     posts = _abb_parse_posts(html)
     items = []
