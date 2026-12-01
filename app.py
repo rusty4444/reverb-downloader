@@ -54,11 +54,13 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.4.3"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+# REVERB_HOME is set when an installed update (CONFIG_DIR/update/app.py) runs, so it
+# still finds static/ and the default config folder next to the original app.py.
+SCRIPT_DIR = Path(os.environ.get("REVERB_HOME") or Path(__file__).resolve().parent)
 STATIC_DIR = SCRIPT_DIR / "static"
 
 # Inside the container, /data/audiobooks is the mounted audiobook library and
@@ -191,6 +193,9 @@ def get_settings():
         "indexers": {
             "minSeeders": 0,
         },
+        "updates": {
+            "check": True,
+        },
         "audiobookshelf": {
             "enabled": True,
             "url": "",
@@ -229,6 +234,8 @@ def get_settings():
                 "libraryId": str(val.get("libraryId") or "").strip(),
                 "provider": str(val.get("provider") or "audible").strip() or "audible",
             }
+        elif k == "updates" and isinstance(val, dict):
+            val = {"check": bool(val.get("check", True))}
         elif k == "indexers" and isinstance(val, dict):
             try:
                 min_s = max(0, int(val.get("minSeeders", 0)))
@@ -249,6 +256,259 @@ def public_settings():
     abs_cfg["apiKey"] = ""
     out["audiobookshelf"] = abs_cfg
     return out
+
+# ---------------------------------------------------------------------------
+# Updates: check GitHub releases, install a newer app.py, roll back
+# ---------------------------------------------------------------------------
+#
+# A release is installed as an "override" copy of app.py in CONFIG_DIR/update/.
+# That folder is the persistent config volume in Docker, so the update survives a
+# container restart. At start-up the built-in app.py hands over to the override
+# when the override is newer, and deletes it once the built-in catches up (a pulled
+# image or a git pull). If an override fails to start, the next start-up drops it
+# and runs the built-in copy again.
+
+UPDATE_REPO = os.environ.get("REVERB_UPDATE_REPO", "rusty4444/reverb-downloader").strip()
+UPDATE_DIR = CONFIG_DIR / "update"
+UPDATE_FILE = UPDATE_DIR / "app.py"
+UPDATE_BOOT_MARK = UPDATE_DIR / "starting"
+UPDATE_CHECK_TTL = 6 * 3600
+_update_cache = {"at": 0.0, "data": None}
+_update_lock = threading.Lock()
+_install_lock = threading.Lock()
+_VERSION_RE = re.compile(r'^APP_VERSION\s*=\s*"([^"]+)"', re.M)
+
+
+def _ver_tuple(v):
+    """'v0.4.2' -> (0, 4, 2). Unparseable parts count as 0."""
+    parts = re.findall(r"\d+", str(v or "").split("-")[0].split("+")[0])
+    return tuple(int(p) for p in parts[:4]) or (0,)
+
+
+def running_override():
+    try:
+        return Path(sys.argv[0]).resolve() == UPDATE_FILE.resolve()
+    except Exception:
+        return False
+
+
+def update_checks_enabled():
+    if os.environ.get("REVERB_UPDATE_CHECK", "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return bool((get_setting("updates", {}) or {}).get("check", True))
+
+
+def _install_support():
+    if os.environ.get("REVERB_UPDATE_INSTALL", "").strip().lower() in ("0", "false", "no", "off"):
+        return False, "In-app install is switched off (REVERB_UPDATE_INSTALL=0)."
+    try:
+        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        probe = UPDATE_DIR / ".write-test"
+        probe.write_text("ok")
+        probe.unlink()
+    except OSError as e:
+        return False, f"The config folder is not writable: {e}"
+    return True, ""
+
+
+def _active_downloads():
+    with sqlite3.connect(DB_PATH) as db:
+        return db.execute(
+            "SELECT COUNT(*) FROM downloads WHERE status IN ('queued', 'downloading', 'converting')"
+        ).fetchone()[0]
+
+
+def _fetch_releases():
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=30"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"Reverb/{APP_VERSION} (update check)",
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read())
+    out = []
+    for rel in data if isinstance(data, list) else []:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name") or "")
+        if not re.match(r"^v?\d+\.\d+", tag):
+            continue
+        out.append({
+            "version": tag.lstrip("v"),
+            "tag": tag,
+            "name": str(rel.get("name") or tag),
+            "notes": str(rel.get("body") or "").strip(),
+            "url": str(rel.get("html_url") or ""),
+            "published_at": str(rel.get("published_at") or ""),
+        })
+    out.sort(key=lambda x: _ver_tuple(x["version"]), reverse=True)
+    return out
+
+
+def check_for_update(force=False):
+    """Releases newer than this one, newest first, with their notes. Cached for 6 hours."""
+    enabled = update_checks_enabled()
+    supported, reason = _install_support()
+    base = {
+        "current": APP_VERSION,
+        "repo": UPDATE_REPO,
+        "enabled": enabled,
+        "install": {"supported": supported, "reason": reason, "in_container": IN_CONTAINER},
+        "override": running_override(),
+    }
+    if not enabled and not force:
+        return {**base, "update_available": False, "latest": "", "releases": [], "checked_at": "", "error": ""}
+    with _update_lock:
+        cached = _update_cache["data"]
+        if not force and cached and time.time() - _update_cache["at"] < UPDATE_CHECK_TTL:
+            data = cached
+        else:
+            try:
+                rels = _fetch_releases()
+                data = {"releases": rels, "error": "", "checked_at": now_iso()}
+                _update_cache.update(at=time.time(), data=data)
+            except Exception as e:
+                logging.warning("Update check failed: %s", e)
+                data = {"releases": (cached or {}).get("releases", []), "error": f"Could not reach GitHub: {e}"[:300],
+                        "checked_at": (cached or {}).get("checked_at", "")}
+                # Try again in 30 minutes rather than on every page load.
+                _update_cache.update(at=time.time() - UPDATE_CHECK_TTL + 1800, data=data)
+    cur = _ver_tuple(APP_VERSION)
+    newer = [r for r in data["releases"] if _ver_tuple(r["version"]) > cur]
+    return {
+        **base,
+        "update_available": bool(newer),
+        "latest": newer[0]["version"] if newer else (data["releases"][0]["version"] if data["releases"] else APP_VERSION),
+        "releases": newer,
+        "checked_at": data["checked_at"],
+        "error": data["error"],
+    }
+
+
+def _restart_into(path, delay=1.0):
+    """Replace this process with `path` after the HTTP response has gone out."""
+    def go():
+        time.sleep(delay)
+        env = dict(os.environ, REVERB_HOME=str(SCRIPT_DIR))
+        logging.info("Restarting into %s", path)
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os.execve(sys.executable, [sys.executable, str(path)], env)
+    threading.Thread(target=go, daemon=True).start()
+
+
+class UpdateError(Exception):
+    def __init__(self, msg, status=400):
+        super().__init__(msg)
+        self.status = status
+
+
+def install_update(version="", force=False):
+    """Download app.py for a newer GitHub release, check it, save it as the override and restart."""
+    supported, reason = _install_support()
+    if not supported:
+        raise UpdateError(reason, 409)
+    if not _install_lock.acquire(blocking=False):
+        raise UpdateError("An update is already being installed", 409)
+    try:
+        active = _active_downloads()
+        if active and not force:
+            raise UpdateError(f"{active} download(s) still running. Wait for them to finish, or update anyway "
+                              "(they will need a Retry).", 409)
+        info = check_for_update(force=True)
+        if info["error"] and not info["releases"]:
+            raise UpdateError(info["error"], 502)
+        want = str(version or "").lstrip("v") or info["latest"]
+        rel = next((r for r in info["releases"] if r["version"] == want), None)
+        if not rel:
+            raise UpdateError(f"Version {want} is not a newer release of {UPDATE_REPO}", 404)
+        src_url = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{urllib.parse.quote(rel['tag'])}/app.py"
+        req = urllib.request.Request(src_url, headers={"User-Agent": f"Reverb/{APP_VERSION} (updater)"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read(8 * 1024 * 1024 + 1)
+        except Exception as e:
+            raise UpdateError(f"Could not download {rel['tag']}: {e}", 502)
+        if len(raw) > 8 * 1024 * 1024:
+            raise UpdateError("The downloaded app.py is larger than 8 MB; refusing it", 502)
+        try:
+            text = raw.decode("utf-8")
+            compile(text, "app.py", "exec")
+        except Exception as e:
+            raise UpdateError(f"The downloaded app.py does not compile: {e}", 502)
+        m = _VERSION_RE.search(text)
+        if not m or m.group(1) != rel["version"]:
+            raise UpdateError(f"The downloaded app.py reports version {m.group(1) if m else 'unknown'}, "
+                              f"expected {rel['version']}", 502)
+        if "class Handler" not in text or "def main" not in text:
+            raise UpdateError("The downloaded file does not look like Reverb's app.py", 502)
+        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = UPDATE_DIR / "app.py.download"
+        tmp.write_bytes(raw)
+        os.replace(tmp, UPDATE_FILE)
+        (UPDATE_DIR / "installed.json").write_text(json.dumps({
+            "version": rel["version"], "tag": rel["tag"], "from": APP_VERSION,
+            "sha256": hashlib.sha256(raw).hexdigest(), "installed_at": now_iso(),
+        }, indent=1))
+        UPDATE_BOOT_MARK.write_text(rel["version"])
+        logging.info("Installed Reverb %s from %s; restarting", rel["version"], src_url)
+        _restart_into(UPDATE_FILE)
+        return {"ok": True, "version": rel["version"], "restarting": True}
+    finally:
+        _install_lock.release()
+
+
+def rollback_update():
+    """Drop the installed update and restart on the copy that shipped with this install."""
+    if not running_override() and not UPDATE_FILE.exists():
+        raise UpdateError("No installed update to roll back", 404)
+    if _active_downloads():
+        raise UpdateError("Downloads are still running. Wait for them to finish first.", 409)
+    builtin = SCRIPT_DIR / "app.py"
+    if not builtin.exists():
+        raise UpdateError(f"The original app.py is missing from {SCRIPT_DIR}", 500)
+    try:
+        os.replace(UPDATE_FILE, UPDATE_DIR / "app.py.rolled-back")
+    except FileNotFoundError:
+        pass
+    UPDATE_BOOT_MARK.unlink(missing_ok=True)
+    m = _VERSION_RE.search(builtin.read_text("utf-8", errors="replace"))
+    _restart_into(builtin)
+    return {"ok": True, "version": m.group(1) if m else "", "restarting": True}
+
+
+def maybe_hand_over_to_update():
+    """Called first thing at start-up by the built-in app.py."""
+    if running_override() or not UPDATE_FILE.exists():
+        return
+    try:
+        m = _VERSION_RE.search(UPDATE_FILE.read_text("utf-8", errors="replace"))
+        newer = m and _ver_tuple(m.group(1)) > _ver_tuple(APP_VERSION)
+        if not newer:
+            print(f"  Removing installed update {m.group(1) if m else '?'}: this copy ({APP_VERSION}) is as new or newer")
+            os.replace(UPDATE_FILE, UPDATE_DIR / "app.py.superseded")
+            UPDATE_BOOT_MARK.unlink(missing_ok=True)
+            return
+        if UPDATE_BOOT_MARK.exists() and UPDATE_BOOT_MARK.read_text().strip() == "booting":
+            # The last hand-over never reached "serving": put the update aside and run this copy.
+            print(f"  Installed update {m.group(1)} failed to start last time; running {APP_VERSION} instead")
+            os.replace(UPDATE_FILE, UPDATE_DIR / "app.py.failed")
+            UPDATE_BOOT_MARK.unlink(missing_ok=True)
+            return
+        UPDATE_BOOT_MARK.write_text("booting")
+        print(f"Reverb {APP_VERSION}: starting installed update {m.group(1)}")
+        env = dict(os.environ, REVERB_HOME=str(SCRIPT_DIR))
+        os.execve(sys.executable, [sys.executable, str(UPDATE_FILE)], env)
+    except OSError as e:
+        print(f"  Could not start installed update: {e}")
+
+
+def mark_update_started():
+    if running_override():
+        UPDATE_BOOT_MARK.unlink(missing_ok=True)
 
 
 def abs_test(url="", api_key=""):
@@ -341,6 +601,8 @@ def set_settings(new):
             _irc_client.reset_if_changed(cur_irc)
         except Exception:
             pass
+    if isinstance(new.get("updates"), dict) and "check" in new["updates"]:
+        current["updates"] = {"check": bool(new["updates"]["check"])}
     if current["format"] not in ("mp3", "m4b"):
         current["format"] = "m4b"
     current["libraryPath"] = str(current["libraryPath"]).strip() or DEFAULT_LIBRARY
@@ -5014,6 +5276,18 @@ HTML = """<!DOCTYPE html>
   .skel-row { display: flex; gap: 14px; overflow: hidden; margin-top: 14px; }
   .skel-card { flex: 0 0 166px; height: 290px; border-radius: 14px; background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 50%, var(--surface) 75%); background-size: 200% 100%; animation: sh 1.4s infinite; border: 1px solid var(--border); }
   @keyframes sh { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+  .update-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); margin-left: 6px; vertical-align: middle; }
+  .changelog { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 6px; max-height: 46vh; overflow: auto; }
+  .changelog .rel { margin: 12px 0 16px; }
+  .changelog .rel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .changelog .rel-head b { font-size: 0.98rem; }
+  .changelog .rel-head a { color: var(--amber-light); font-size: 0.78rem; text-decoration: none; }
+  .changelog h4, .changelog h5 { margin: 12px 0 6px; font-size: 0.86rem; color: var(--amber-light); }
+  .changelog ul { margin: 6px 0; padding-left: 20px; }
+  .changelog li, .changelog p { color: #d6d3d1; font-size: 0.86rem; line-height: 1.55; margin: 4px 0; }
+  .changelog code { background: var(--surface-2); padding: 1px 5px; border-radius: 5px; font-size: 0.8rem; }
+  .changelog a { color: var(--amber-light); }
+  .update-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
 </style>
 </head>
 <body>
@@ -5608,6 +5882,10 @@ async function renderSettings() {
       <div class="hint">Off: this page works without a key on your network, and only apps need one. On: every request needs a key, including this page.</div>
     </div>
     <div class="form-group">
+      <h3>Updates</h3>
+      <div id="updatesBody"><div class="hint">Loading…</div></div>
+    </div>
+    <div class="form-group">
       <h3>Save</h3>
       <button class="btn" id="saveSettings">Save settings</button>
       <div class="hint">Version <b>${escapeHtml(s.version || '')}</b>. Reverb hosts no files. It searches the catalogues you switch on and saves to your own library. Only download books you have the right to download. Provided as is, without warranty.</div>
@@ -5631,6 +5909,8 @@ async function renderSettings() {
     });
   }
   loadKeys();
+  renderUpdatesCard(s);
+  if (!state.update) checkForUpdates().then(() => renderUpdatesCard(s));
   $('#keyCreate').onclick = async () => {
     try {
       const k = await api('/api/keys', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name: $('#keyName').value }) });
@@ -5733,7 +6013,145 @@ function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// ---------- updates ----------
+function mdLite(md) {
+  // Small, safe Markdown subset for GitHub release notes: headings, bullets, bold, code, links.
+  const inline = t => escapeHtml(t)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\\*\\*([^*]+)\\*\\*/g, '<b>$1</b>')
+    .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, (m, a, u) => `<a href="${u}" target="_blank" rel="noopener">${a}</a>`);
+  const out = []; let list = false;
+  for (const raw of String(md || '').replace(/\\r/g, '').split('\\n')) {
+    const line = raw.trimEnd();
+    const li = line.match(/^\\s*[-*]\\s+(.*)$/);
+    if (!li && list) { out.push('</ul>'); list = false; }
+    if (li) { if (!list) { out.push('<ul>'); list = true; } out.push('<li>' + inline(li[1]) + '</li>'); }
+    else if (/^###\\s+/.test(line)) out.push('<h5>' + inline(line.replace(/^###\\s+/, '')) + '</h5>');
+    else if (/^#{1,2}\\s+/.test(line)) out.push('<h4>' + inline(line.replace(/^#{1,2}\\s+/, '')) + '</h4>');
+    else if (line.trim()) out.push('<p>' + inline(line) + '</p>');
+  }
+  if (list) out.push('</ul>');
+  return out.join('');
+}
+function changelogHtml(rels) {
+  return rels.map(r => `<div class="rel"><div class="rel-head"><b>${escapeHtml(r.name || ('v' + r.version))}</b>` +
+    `<a href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml((r.published_at || '').slice(0, 10))} · GitHub</a></div>` +
+    (mdLite(r.notes) || '<p class="muted">No release notes.</p>') + '</div>').join('');
+}
+function skippedVersion() { try { return localStorage.getItem('reverbSkipVersion') || ''; } catch (e) { return ''; } }
+async function installUpdate(info, version, force) {
+  const modal = $('#modal'), backdrop = $('#modalBackdrop');
+  let res;
+  try {
+    res = await api('/api/update/install', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ version, force: !!force }) });
+  } catch (e) {
+    if (/download\\(s\\) still running/.test(e.message) && confirm(e.message + '\\n\\nUpdate anyway?')) return installUpdate(info, version, true);
+    toast('Update failed: ' + e.message); return;
+  }
+  modal.innerHTML = `<h2>Updating to ${escapeHtml(res.version)}</h2><p>Reverb is restarting. This page reloads when it is back.</p>`;
+  backdrop.classList.add('open');
+  const until = Date.now() + 120000;
+  while (Date.now() < until) {
+    await new Promise(r => setTimeout(r, 2500));
+    try {
+      const v = await fetch('/api/version', { cache: 'no-store' }).then(r => r.json());
+      if (v.version === res.version) { location.reload(); return; }
+    } catch (e) { /* still restarting */ }
+  }
+  modal.innerHTML = `<h2>Still restarting</h2><p>Reverb has not come back as ${escapeHtml(res.version)} after two minutes. Check its log, then reload this page. If the new version cannot start, Reverb goes back to ${escapeHtml(info.current)} on its next start.</p><button class="btn" onclick="location.reload()">Reload</button>`;
+}
+function showUpdatePrompt(info) {
+  const modal = $('#modal'), backdrop = $('#modalBackdrop');
+  const latest = info.releases[0];
+  const can = info.install && info.install.supported;
+  modal.innerHTML = `
+    <h2>Reverb ${escapeHtml(latest.version)} is available</h2>
+    <p class="muted" style="margin:4px 0 0">You have ${escapeHtml(info.current)}. ${info.releases.length > 1 ? info.releases.length + ' releases since then.' : ''}</p>
+    <div class="changelog">${changelogHtml(info.releases)}</div>
+    ${can ? '' : `<div class="hint">${escapeHtml(info.install.reason || 'In-app install is not available here.')} Update by pulling the new version instead.</div>`}
+    ${info.install && info.install.in_container && can ? '<div class="hint">In Docker the update is saved in your config volume, so it survives a restart. Pulling or rebuilding a newer image replaces it.</div>' : ''}
+    <div class="update-actions">
+      ${can ? '<button class="btn" id="updNow">Update now</button>' : ''}
+      <button class="btn secondary" id="updLater">Later</button>
+      <button class="btn secondary" id="updSkip">Skip this version</button>
+    </div>`;
+  backdrop.classList.add('open');
+  const close = () => backdrop.classList.remove('open');
+  if (can) $('#updNow').onclick = () => installUpdate(info, latest.version);
+  $('#updLater').onclick = () => { try { sessionStorage.setItem('reverbUpdateLater', latest.version); } catch (e) {} close(); };
+  $('#updSkip').onclick = () => { try { localStorage.setItem('reverbSkipVersion', latest.version); } catch (e) {} close(); };
+}
+async function checkForUpdates(opts) {
+  opts = opts || {};
+  let info;
+  try { info = await api('/api/update' + (opts.force ? '?force=1' : '')); } catch (e) { return null; }
+  state.update = info;
+  const link = $('#nav a[data-route="/settings"]');
+  if (link) {
+    const dot = link.querySelector('.update-dot');
+    if (info.update_available && !dot) link.insertAdjacentHTML('beforeend', '<span class="update-dot" title="Update available"></span>');
+    if (!info.update_available && dot) dot.remove();
+  }
+  if (!opts.prompt || !info.update_available) return info;
+  const v = info.releases[0].version;
+  let later = '';
+  try { later = sessionStorage.getItem('reverbUpdateLater') || ''; } catch (e) {}
+  if (opts.force || (skippedVersion() !== v && later !== v)) showUpdatePrompt(info);
+  return info;
+}
+function renderUpdatesCard(s) {
+  const box = $('#updatesBody');
+  if (!box) return;
+  const info = state.update;
+  const on = !(s.updates && s.updates.check === false);
+  let status = '<span class="muted">Not checked yet.</span>';
+  if (info) {
+    if (info.error) status = `<span class="muted">${escapeHtml(info.error)}</span>`;
+    else if (info.update_available) status = `<b>${escapeHtml(info.latest)}</b> is available.`;
+    else if (info.checked_at) status = `You are up to date (checked ${escapeHtml(info.checked_at.replace('T', ' ').slice(0, 16))}).`;
+  }
+  box.innerHTML = `
+    <div class="toggle-row" style="margin:6px 0 10px">
+      <div class="toggle ${on ? 'on' : ''}" id="updCheckToggle"><div class="knob"></div></div>
+      <span>Check GitHub for new versions</span>
+    </div>
+    <div>Installed: <b>${escapeHtml(s.version || '')}</b>${info && info.override ? ' (installed in-app)' : ''}. ${status}</div>
+    <div class="update-actions">
+      <button class="btn secondary" id="updCheckNow">Check now</button>
+      ${info && info.update_available ? `<button class="btn" id="updShow">See what's new in ${escapeHtml(info.latest)}</button>` : ''}
+      ${info && info.override ? '<button class="btn secondary" id="updRollback">Roll back to the original version</button>' : ''}
+    </div>
+    <div class="hint">Reverb asks api.github.com for the releases of ${escapeHtml((info && info.repo) || 'rusty4444/reverb-downloader')} at most every 6 hours. It sends nothing about you or your library.</div>`;
+  $('#updCheckToggle').onclick = async () => {
+    const want = !$('#updCheckToggle').classList.contains('on');
+    try {
+      await api('/api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ updates: { check: want } }) });
+      s.updates = { check: want }; toast(want ? 'Update checks on' : 'Update checks off');
+      if (want) await checkForUpdates();
+      renderUpdatesCard(s);
+    } catch (e) { toast('Failed to save: ' + e.message); }
+  };
+  $('#updCheckNow').onclick = async () => {
+    $('#updCheckNow').disabled = true;
+    const r = await checkForUpdates({ force: true });
+    if (!r) toast('Could not check for updates');
+    else if (!r.update_available && !r.error) toast('You have the latest version');
+    renderUpdatesCard(s);
+    if (r && r.update_available) showUpdatePrompt(r);
+  };
+  if ($('#updShow')) $('#updShow').onclick = () => showUpdatePrompt(info);
+  if ($('#updRollback')) $('#updRollback').onclick = async () => {
+    if (!confirm('Remove the in-app update and restart on the version that came with this install?')) return;
+    try {
+      const r = await api('/api/update/rollback', { method: 'POST' });
+      toast('Restarting on ' + r.version);
+      setTimeout(() => location.reload(), 6000);
+    } catch (e) { toast('Roll back failed: ' + e.message); }
+  };
+}
+
 route();
+checkForUpdates({ prompt: true });
 </script>
 </body>
 </html>
@@ -5821,7 +6239,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "Invalid access key" if key else "Access key required", "auth": "key"}, 401)
             return None
         if client and (route.startswith("/api/keys") or route.startswith("/api/audiobookshelf")
-                       or route in ("/api/settings", "/api/auth")):
+                       or route.startswith("/api/update/") or route in ("/api/settings", "/api/auth")):
             self._send_json({"error": "Not available to app keys"}, 403)
             return None
         return route
@@ -5898,6 +6316,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": str(e)}, e.status)
         if route == "/api/settings":
             return self._send_json({**public_settings(), "defaultLibrary": DEFAULT_LIBRARY, "version": APP_VERSION, "in_container": IN_CONTAINER})
+        if route == "/api/update":
+            return self._send_json(check_for_update(force=get("force") in ("1", "true")))
         if route == "/api/search":
             q = get("q").strip()
             source = get("source", "all")
@@ -6120,6 +6540,14 @@ class Handler(BaseHTTPRequestHandler):
             set_settings(body)
             owned_invalidate()
             return self._send_json(public_settings())
+        if route in ("/api/update/install", "/api/update/rollback"):
+            body = self._read_body()
+            try:
+                if route.endswith("/install"):
+                    return self._send_json(install_update(body.get("version"), force=bool(body.get("force"))))
+                return self._send_json(rollback_update())
+            except UpdateError as e:
+                return self._send_json({"error": str(e)}, e.status)
         if route == "/api/audiobookshelf/test":
             body = self._read_body()
             return self._send_json(abs_test(body.get("url"), body.get("apiKey")))
@@ -6238,6 +6666,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    maybe_hand_over_to_update()
     init_db()
     lib = library_dir()
     print(f"Reverb v{APP_VERSION} serving on port {DEFAULT_PORT}")
@@ -6246,7 +6675,10 @@ def main():
     print(f"  Container mode: {IN_CONTAINER}")
     if shutil.which("ffmpeg") is None:
         print("  WARNING: ffmpeg not found — M4B conversion and chapter merge will fail")
+    if running_override():
+        print(f"  Running installed update from {UPDATE_FILE} (original: {SCRIPT_DIR / 'app.py'})")
     server = ThreadingHTTPServer((BIND_HOST, DEFAULT_PORT), Handler)
+    mark_update_started()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

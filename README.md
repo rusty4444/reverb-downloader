@@ -25,6 +25,7 @@ converts it to a chaptered M4B and files it as `Author/Title/` in the folder you
 - **Audiobookshelf integration** (optional). Finished books are picked up and matched automatically, books you already own are left out of Discover, and search results you already have are marked "In your library".
 - **Library file actions.** Rename and move a book's folder, split a collection, or delete a book.
 - **Access keys and an app API**, so a phone app can use your server. [Yarn](https://samrusselltech.net/apps/yarn/) support is coming soon.
+- **In-app updates.** Reverb checks this repository's GitHub releases, shows the changelog when a new version is out and can install it for you.
 - **Works behind a filtering DNS.** Falls back to DNS-over-HTTPS when a catalogue's address is blocked locally.
 
 | Search | Downloads |
@@ -56,7 +57,7 @@ docker compose up -d --build
 
 Open `http://<your-server>:8788`. Settings and queue history live in the `config` volume.
 
-To update: `git pull && docker compose up -d --build`.
+To update: accept the update prompt in the web page (see [Updates](#updates)), or `git pull && docker compose up -d --build`.
 
 <details>
 <summary>Without Compose</summary>
@@ -161,6 +162,23 @@ Reverb does not operate, mirror or endorse any of these services and has no cont
 particular book may be downloaded depends on the book and on where you live. Check before you switch a catalogue on, and
 see the notice at the top of this page.
 
+### Updates
+
+Reverb asks the GitHub API for this repository's releases when you open the web page, at most every six hours. It sends
+nothing about you or your library. When a newer release is out it shows the changelog with three choices:
+
+- **Update now** downloads that release's `app.py`, checks it compiles and reports the expected version, saves it as
+  `update/app.py` in the config folder and restarts Reverb on it. In Docker the config folder is a volume, so the update
+  survives a restart. Reverb asks first if downloads are still running, because a restart interrupts them.
+- **Later** asks again next time you open the page. **Skip this version** stays quiet until the next release.
+
+**Settings → Updates** has the on/off switch, **Check now**, and **Roll back** to return to the version you installed
+with. If an installed update fails to start, Reverb sets it aside on the next start and runs your original copy. When you
+pull or rebuild a version that is as new or newer, Reverb removes the in-app copy and runs the new one.
+
+Under systemd, the restart replaces the process in place, so the unit keeps running. Turn the check off with
+`REVERB_UPDATE_CHECK=0`, or keep the prompt but hide **Update now** with `REVERB_UPDATE_INSTALL=0`.
+
 ### Configuration
 
 | Variable | Default | Meaning |
@@ -170,6 +188,8 @@ see the notice at the top of this page.
 | `REVERB_LIBRARY` | `./library` (`/data/audiobooks` in Docker) | Default library folder |
 | `REVERB_CONFIG_DIR` | `./.reverb` (`/data/config` in Docker) | Database, cover cache and temporary files |
 | `REVERB_ENCODE_WORKERS` | CPU count minus two, between 2 and 8 | Parallel ffmpeg encoders used when converting |
+| `REVERB_UPDATE_CHECK` | `1` | `0` stops Reverb asking GitHub for new releases |
+| `REVERB_UPDATE_INSTALL` | `1` | `0` keeps the update prompt but removes **Update now** |
 
 ## Using it from an app
 
