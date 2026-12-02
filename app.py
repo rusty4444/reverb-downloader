@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -1868,6 +1868,7 @@ def build_discover_response(view="overview", source="all", genre="", limit=None,
             books = discover_librivox(sh, g, want, refresh=refresh)
         else:
             books = []
+        books = [b for b in books if is_audiobook_candidate(b)]
         if owned and show_owned:
             # Checking view: keep owned books but say which ones would normally be hidden.
             books = [{**b, "in_library": is_owned(b, owned)} for b in books[:lim]]
@@ -2376,7 +2377,7 @@ def search_irc(q, limit=25):
     global _irc_last_query
     _irc_last_query = q
     cfg = get_settings()["irc"]
-    records = _irc_search_fetch(cfg, q)
+    records = [r for r in _irc_search_fetch(cfg, q) if is_audiobook_candidate(r)]
     if cfg.get("audioOnly"):
         records = [r for r in records if r.get("_is_audio")]
         # Popular titles can hit SearchBot's 1,000-match cap with ebooks before any
@@ -2384,7 +2385,8 @@ def search_irc(q, limit=25):
         if not records and not re.search(r"\b(mp3|m4b|audiobook|m4a)\b", q, re.I):
             for suffix in ("mp3", "m4b"):
                 try:
-                    extra = [r for r in _irc_search_fetch(cfg, f"{q} {suffix}") if r.get("_is_audio")]
+                    extra = [r for r in _irc_search_fetch(cfg, f"{q} {suffix}")
+                             if r.get("_is_audio") and is_audiobook_candidate(r)]
                     if extra:
                         records = extra
                         break
@@ -2690,6 +2692,7 @@ def _indexer_native_record(source, source_id, raw_title, magnet, size_bytes=0, s
         "source": source,
         "source_id": source_id,
         "title": title or raw_title,
+        "raw_title": raw_title,
         "author": author or "Unknown Author",
         "narrator": "",
         "duration_sec": duration_sec,
@@ -2816,6 +2819,7 @@ def _indexer_finalize(items, limit, source, cache):
     min_seeds = int((get_settings().get("indexers") or {}).get("minSeeders", 0) or 0)
     if min_seeds > 0:
         items = [it for it in items if it["_seeders"] >= min_seeds]
+    items = [it for it in items if is_audiobook_candidate(it)]
     items.sort(key=lambda x: (-x["_seeders"], x["title"].lower()))
     out = []
     for it in items[:limit]:
@@ -3360,6 +3364,7 @@ def search_piratebay(q, limit=20):
             "source": "piratebay",
             "source_id": rid,
             "title": title or raw_title,
+            "raw_title": raw_title,
             "author": author or "Unknown Author",
             "narrator": "",
             "duration_sec": None,
@@ -3375,6 +3380,7 @@ def search_piratebay(q, limit=20):
             "_leechers": leechers,
         })
 
+    items = [it for it in items if is_audiobook_candidate(it)]
     items.sort(key=lambda x: (-x["_seeders"], x["title"].lower()))
     out = []
     for it in items[:limit]:
@@ -5573,6 +5579,52 @@ def library_delete(rel):
     return {"deleted": rel, "files": entry["files"], "size_bytes": entry["size_bytes"]}
 
 
+# Match release tags, not substrings ("Avi" is also an author's name).
+_NON_AUDIO_TAG_RE = re.compile(
+    r"(?<![^\W_])(?:"
+    r"dvd[ ._-]?rip|b[dr][ ._-]?rip|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|"
+    r"hdtv|pdtv|dvdscr|dvdr|remux|xvid|divx|x26[456]|h[ ._-]?26[456]|hevc|av1|mkv|mp4|m4v|wmv|flv|webm|"
+    r"(?:480|576|720|1080|1440|2160|4320)[pi]|"
+    r"s\d{1,2}[ ._-]*e\d{1,3}(?:[ ._-]*e\d{1,3})*|\d{1,2}x\d{2,3}|"
+    r"epub|mobi|pdf|azw3?|kfx|fb2|djvu?|cb[rz]|ebooks?"
+    r")(?![^\W_])", re.I,
+)
+_NON_AUDIO_FILE_RE = re.compile(
+    r"\.(?:avi|mkv|mp4|m4v|mov|wmv|flv|webm|mpg|mpe|mpeg|m2ts|mts|ts|vob|ogv|3gp|iso|"
+    r"epub|mobi|pdf|azw3?|kfx|fb2|djvu?|cb[rz]|lit|rtf|docx?)(?![^\W_])", re.I,
+)
+# Ambiguous formats need brackets/extensions; AVI also counts as a trailing release tag.
+_NON_AUDIO_FORMAT_RE = re.compile(
+    r"[\[({]\s*(?:avi|mkv|mp4|m4v|mov|wmv|flv|webm|mpeg|vob|video|movie|tv|lit|rtf|docx?)\s*[\])}]|"
+    r"(?<![^\W_])avi(?=[ ._-]*(?:$|release\b|zip\b|rar\b|7z\b))", re.I,
+)
+
+
+def _non_audiobook_text(value):
+    text = unicodedata.normalize("NFKC", html_unescape(urllib.parse.unquote(str(value or ""))))
+    return bool(_NON_AUDIO_TAG_RE.search(text) or _NON_AUDIO_FILE_RE.search(text)
+                or _NON_AUDIO_FORMAT_RE.search(text))
+
+
+def is_audiobook_candidate(book):
+    """Reject video/ebook release evidence, never scan a synopsis or cover URL.
+
+    This is a negative filter: unknown formats remain eligible. Audio tags do not
+    override explicit video/ebook tags, including inside archive names.
+    """
+    for key in ("title", "filename", "file_name", "raw_title", "release_title"):
+        if _non_audiobook_text(book.get(key)):
+            return False
+    target = str(book.get("audio_url") or "")
+    if target.startswith("magnet:?"):
+        names = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query).get("dn", [])
+    elif target.startswith("!"):
+        names = [target.partition(" ")[2]]  # IRC filename, not the bot nickname
+    else:
+        names = [urllib.parse.urlsplit(target).path.rsplit("/", 1)[-1]]
+    return not any(_non_audiobook_text(name) for name in names)
+
+
 def find_book_record(source, id):
     """Full book record for a search result, by source and id."""
     getters = {
@@ -5587,6 +5639,8 @@ def find_book_record(source, id):
         raise LibraryError("Unknown source")
     b = fn(id)
     if isinstance(b, dict):
+        if not is_audiobook_candidate(b):
+            raise LibraryError("This result is a video or ebook, not an audiobook.")
         b["synopsis"] = book_synopsis(b)
     return b
 
@@ -7080,6 +7134,7 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception as e:
                             errors[name] = str(e)[:200]
             _order = {"fullaudiobooks": 0, "goldenaudiobooks": 1, "librivox": 2, "irc": 3, "knaben": 6, "limetorrents": 7, "audiobookbay": 10, "piratebay": 11, "magnet": 12}
+            books = [b for b in books if is_audiobook_candidate(b)]
             books.sort(key=lambda b: (_order.get(b["source"], 9), b["title"].lower()))
             owned = owned_index()
             for b in books:
@@ -7145,7 +7200,7 @@ class Handler(BaseHTTPRequestHandler):
                         "category": shelf,
                         "description": "",
                     })
-                return self._send_json({"books": books, "shelf": shelf})
+                return self._send_json({"books": [b for b in books if is_audiobook_candidate(b)], "shelf": shelf})
             except Exception as e:
                 return self._send_json({"error": str(e)[:200], "books": []}, 502)
         if route == "/api/book":
@@ -7233,6 +7288,7 @@ class Handler(BaseHTTPRequestHandler):
                     books += search_piratebay(q, 20)
                 except Exception:
                     pass
+            books = [b for b in books if is_audiobook_candidate(b)]
             owned = owned_index()
             for b in books:
                 b["in_library"] = is_owned(b, owned)
@@ -7252,6 +7308,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = {**rec, **{k: v for k, v in body.items() if v not in (None, "")}}
             if not body.get("title") or not body.get("author") or not body.get("source"):
                 return self._send_json({"error": "title, author and source required"}, 400)
+            if not is_audiobook_candidate(body):
+                return self._send_json({"error": "This result is a video or ebook, not an audiobook."}, 400)
             id = create_download(body)
             enqueue_download(id)
             return self._send_json({"id": id, "status": "queued"})
