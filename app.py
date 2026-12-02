@@ -108,6 +108,7 @@ class _DownloadControl:
         self.cancel_event = threading.Event()
         self.done_event = threading.Event()
         self.deleted = False
+        self.delete_record = None
         self._lock = threading.Lock()
         self._procs = set()
 
@@ -264,28 +265,106 @@ def _has_resume_state(dl_id):
         return False
 
 
+def _placement_manifest(record):
+    try:
+        rows = json.loads((record or {}).get("placed_files") or "[]")
+        return rows if isinstance(rows, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+_placement_lock = threading.RLock()
+
+
+def _cleanup_placed_files(record):
+    """Remove only this job's exact promoted inodes, restoring prior files on failure.
+
+    Never recursively delete library folders or remove a file replaced by another job.
+    The persisted intent also handles a crash between os.replace and completion status.
+    """
+    if not record:
+        return
+    manifest = _placement_manifest(record)
+    lib = library_dir().resolve()
+    with _placement_lock:
+        for entry in reversed(manifest):
+            try:
+                dest = Path(entry["path"])
+                if lib not in dest.parent.resolve().parents and dest.parent.resolve() != lib:
+                    continue
+                st = dest.lstat()
+                if (st.st_dev, st.st_ino) != (entry.get("device"), entry.get("inode")):
+                    continue
+                backup = entry.get("backup")
+                backup_path = _dl_workspace(record["id"]) / str(backup or "")
+                ws = _dl_workspace(record["id"]).resolve()
+                if backup and ws in backup_path.resolve().parents and backup_path.is_file():
+                    os.replace(str(backup_path), str(dest))
+                else:
+                    dest.unlink()
+                for parent in (dest.parent, dest.parent.parent):
+                    if parent == lib or lib not in parent.resolve().parents:
+                        break
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+            except FileNotFoundError:
+                pass
+        # Legacy rows predate manifests. Keep their historical single-file Delete behaviour.
+        if not manifest and record.get("path"):
+            p = Path(record["path"])
+            if lib in p.parent.resolve().parents:
+                p.unlink(missing_ok=True)
+
+
 def _place_file_atomic(src, dest):
-    """Place src at dest non-destructively (preserving src in workspace) via atomic replace."""
+    """Preserve inputs and journal exact output ownership before atomic promotion."""
     _check_cancelled()
-    src_p = Path(src)
-    dest_p = Path(dest)
+    src_p, dest_p = Path(src), Path(dest)
     dest_p.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest_p.with_name(f".{dest_p.name}.{uuid.uuid4().hex[:8]}.reverb.tmp")
+    ctrl = _current_ctrl()
     try:
         try:
             os.link(str(src_p), str(tmp))
         except OSError:
             shutil.copy2(str(src_p), str(tmp))
-        _check_cancelled()
-        os.replace(str(tmp), str(dest_p))
+        # Delete uses this same owner lock. The check, journal, promotion and output
+        # registration form one serialized boundary, never a check-then-act window.
+        lock = ctrl._lock if ctrl else _placement_lock
+        with lock, _placement_lock:
+            _check_cancelled()
+            if ctrl:
+                record = get_download(ctrl.dl_id)
+                if not record:
+                    raise _DownloadCancelled("Download deleted")
+                entries = _placement_manifest(record)
+                previous = next((r for r in entries if r.get("path") == str(dest_p)), None)
+                existing = dest_p.lstat() if dest_p.exists() else None
+                owned = bool(previous and existing and
+                             (existing.st_dev, existing.st_ino) == (previous.get("device"), previous.get("inode")))
+                backup = previous.get("backup", "") if owned and previous else ""
+                if existing and not owned:
+                    ws = _dl_workspace(ctrl.dl_id)
+                    backup = "placement-backups/" + uuid.uuid4().hex + ".bak"
+                    backup_path = ws / backup
+                    backup_path.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.link(str(dest_p), str(backup_path))
+                    except OSError:
+                        shutil.copy2(str(dest_p), str(backup_path))
+                st = tmp.stat()
+                entry = {"path": str(dest_p), "device": st.st_dev, "inode": st.st_ino, "backup": backup}
+                entries = [r for r in entries if r.get("path") != str(dest_p)] + [entry]
+                # Intent is committed before replace. Cleanup compares exact inode IDs,
+                # so a failed replace cannot delete the pre-existing destination.
+                update_download(ctrl.dl_id, placed_files=json.dumps(entries))
+            os.replace(str(tmp), str(dest_p))
         return dest_p
     except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+        tmp.unlink(missing_ok=True)
         raise
-
 
 def _prepare_clean_dir(path):
     """Recreate a scratch directory (e.g. conversion or extraction output) from scratch."""
@@ -345,6 +424,7 @@ def init_db():
         if "torbox_id" not in cols:
             db.execute("ALTER TABLE downloads ADD COLUMN torbox_id TEXT NOT NULL DEFAULT ''")
         for name, declaration in {
+            "placed_files": "TEXT NOT NULL DEFAULT '[]'",
             "error_code": "TEXT NOT NULL DEFAULT ''",
             "error_hint": "TEXT NOT NULL DEFAULT ''",
             "error_diagnostic": "TEXT NOT NULL DEFAULT ''",
@@ -951,32 +1031,31 @@ def delete_download(id):
     with _dl_lock:
         ctrl = _dl_active.get(id)
         if ctrl is not None:
-            ctrl.cancel(deleted=True)
-    d = get_download(id)
+            # Serialize with promotion and freeze its last persisted ownership manifest
+            # before removing the queue row. The worker retains it for deferred cleanup.
+            with ctrl._lock:
+                d = get_download(id)
+                ctrl.delete_record = d
+                ctrl.deleted = True
+                ctrl.cancel_event.set()
+        else:
+            d = get_download(id)
+    if ctrl is not None:
+        ctrl.cancel(deleted=True)
     if d and str(d.get("torbox_id") or "").strip():
         threading.Thread(target=torbox_forget, args=(d,), daemon=True).start()
     with db_connect() as db:
         db.execute("DELETE FROM downloads WHERE id=?", (id,))
-    if d and d.get("path"):
-        try:
-            p = Path(d["path"])
-            p.unlink(missing_ok=True)
-            lib = library_dir().resolve()
-            for parent in (p.parent, p.parent.parent):
-                try:
-                    if parent.resolve() != lib and lib in parent.resolve().parents:
-                        parent.rmdir()
-                except OSError:
-                    break
-        except Exception:
-            pass
     if ctrl is not None:
         if not ctrl.done_event.wait(1.0):
             ctrl.force_kill_procs()
             ctrl.done_event.wait(2.0)
+        # The worker owns cleanup while any reader/writer may still be alive.
         if ctrl.done_event.is_set():
+            _cleanup_placed_files(d)
             _cleanup_workspace(id)
     else:
+        _cleanup_placed_files(d)
         _cleanup_workspace(id)
     return True
 
@@ -2162,7 +2241,7 @@ def build_discover_response(view="overview", source="all", genre="", limit=None,
 IRC_SEARCH_TIMEOUT = 35.0
 IRC_DCC_TIMEOUT = 120.0
 _IRC_AUDIO_EXTS = {".m4b", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".flac", ".wav"}
-_IRC_ARCHIVE_EXTS = {".zip", ".rar", ".7z"}
+_IRC_ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".zab"}
 _IRC_BOOK_EXTS = {".epub", ".pdf", ".mobi", ".azw3", ".azw", ".cbz", ".cbr", ".fb2", ".lit", ".rtf", ".djvu"} | _IRC_ARCHIVE_EXTS
 _IRC_ARCHIVE_MIN_AUDIO_BYTES = 100 * 1024 * 1024  # 100 MB threshold for .zip/.rar/.7z audiobook archives
 _IRC_IGNORE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".opf", ".nfo", ".sfv", ".par2", ".db", ".url", ".txt", ".htm", ".html"}
@@ -4962,41 +5041,51 @@ def _download_torrent_inner(d, ctx):
 
     _check_cancelled(d["id"])
 
-    # Collect downloaded audio files (or extract audio archives into fresh scratch while keeping archives intact)
+    # Loose audio and archived books can coexist in a collection. Group each
+    # source tree independently so extraction scratch directories never become titles.
     audio_files = sorted(
         [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
         key=_natural_sort_key,
     )
-    if not audio_files:
-        archives = sorted(
-            [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_ARCHIVE_EXTS],
-            key=_natural_sort_key,
-        )
-        if archives:
-            extract_dir = _prepare_clean_dir(tmp_dir / "extracted")
-            for arc in archives:
-                _check_cancelled(d["id"])
-                aext = arc.suffix.lower()
-                if aext == ".zip" and zipfile.is_zipfile(arc):
-                    with zipfile.ZipFile(arc) as zf:
-                        zf.extractall(extract_dir)
-                elif shutil.which("unar"):
-                    r = subprocess.run(["unar", "-q", "-o", str(extract_dir), str(arc)], capture_output=True, text=True, timeout=600)
-                    if r.returncode != 0:
-                        raise RuntimeError("Archive extraction failed: %s" % (r.stderr.strip() or "unar error")[:200])
-            audio_files = sorted(
+    groups = _torrent_book_groups(audio_files, dl_dir, fallback_title=d.get("title") or "")
+    archives = sorted(
+        [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_ARCHIVE_EXTS],
+        key=_natural_sort_key,
+    )
+    if archives:
+        extracted_root = _prepare_clean_dir(tmp_dir / "extracted")
+        for idx, arc in enumerate(archives):
+            _check_cancelled(d["id"])
+            extract_dir = extracted_root / f"archive-{idx:04d}"
+            extract_dir.mkdir()
+            if zipfile.is_zipfile(arc):  # also supports audiobook ZIPs renamed .zab
+                with zipfile.ZipFile(arc) as zf:
+                    base = extract_dir.resolve()
+                    for member in zf.infolist():
+                        candidate = (base / member.filename).resolve()
+                        if base != candidate and base not in candidate.parents:
+                            raise RuntimeError("Archive contains an unsafe file path")
+                        if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                            raise RuntimeError("Archive contains a symbolic link")
+                    zf.extractall(extract_dir)
+            elif shutil.which("unar"):
+                r = subprocess.run(["unar", "-q", "-o", str(extract_dir), str(arc)], capture_output=True, text=True, timeout=600)
+                if r.returncode != 0:
+                    raise RuntimeError("Archive extraction failed: %s" % (r.stderr.strip() or "unar error")[:200])
+            else:
+                raise RuntimeError("Archive extraction requires unar; retained files have not been discarded")
+            extracted = sorted(
                 [p for p in extract_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
                 key=_natural_sort_key,
             )
-
+            audio_files.extend(extracted)
+            groups.extend(_torrent_book_groups(extracted, extract_dir, fallback_title=arc.stem))
     if not audio_files:
         raise RuntimeError("Torrent finished but contained no supported audio files")
 
     conv_dir = _prepare_clean_dir(tmp_dir / "conv")
 
-    # Split collection torrents into per-book groups BEFORE placing.
-    # Prepare ALL books & conversions first; only place into library once every book is ready.
-    groups = _torrent_book_groups(audio_files, dl_dir, fallback_title=d.get("title") or "")
+    # Prepare ALL books & conversions first; only place once every book is ready.
     if len(groups) > 1:
         all_placements = []
         first_path = None
@@ -5213,6 +5302,7 @@ def process_download(id, _ctrl=None):
         _ctrl.force_kill_procs()
         _dl_tls.ctrl = None
         if _ctrl.deleted or get_download(id) is None:
+            _cleanup_placed_files(_ctrl.delete_record)
             _cleanup_workspace(id)
         with _dl_lock:
             if _dl_active.get(id) is _ctrl:

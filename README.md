@@ -240,6 +240,12 @@ API queue records retain `error` and `detail` for existing clients and add `erro
 Each active or failed download keeps its working files and checkpoints in a per-download folder inside your config directory
 (`REVERB_CONFIG_DIR/temp/dl-<id>`, which is inside `/data/config` in Docker) rather than `/tmp`.
 
+An upgrade cannot recover partial files already deleted by an older version. Existing torrent payloads that are still
+present can be hash-checked and reused; the durable HTTP checkpoints apply to transfers started by this version.
+Mixed collections containing loose audio plus ZIP/RAR/7z or renamed `.zab` audiobook archives process both, rather than
+silently skipping archived books. Failed collection placement retains its inputs and records every promoted output,
+so deleting that failed job cleans up only its own files.
+
 - **Automatic recovery on restart.** Downloads that were `queued`, `downloading` or `converting` when Reverb stopped or
   restarted are automatically re-queued on startup and continue from preserved progress. Historically `failed` rows are
   not restarted automatically; click **Retry** when you want to try them again.
