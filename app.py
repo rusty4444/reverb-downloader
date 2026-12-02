@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -438,6 +438,14 @@ def init_db():
             "UPDATE downloads SET status='queued', error='', "
             "detail='Queued to resume after restart', updated_at=? "
             "WHERE status IN ('downloading', 'converting')",
+            (now_iso(),),
+        )
+        # Older releases surfaced busy ports as failures. Adopt those jobs into
+        # the new waiting lane; do not auto-retry unrelated historical failures.
+        db.execute(
+            "UPDATE downloads SET status='queued', error='', error_code='', error_hint='', "
+            "error_diagnostic='', detail='Waiting for torrent slot after update', updated_at=? "
+            "WHERE status='failed' AND error_code='torrent_port'",
             (now_iso(),),
         )
         rows = db.execute("SELECT id, status FROM downloads").fetchall()
@@ -4683,8 +4691,11 @@ def _aria2_failure(exit_code, lines=(), *, timed_out=False, metadata=False, peer
         return DownloadFailure("disk_full", "Not enough disk space to finish the download.", "Free space on the config/download and audiobook library volumes, then Retry. " + saved, False, diagnostic)
     if "permission denied" in lower or exit_code in (15, 16, 18):
         return DownloadFailure("storage_access", "Cannot access the download folder.", "Check folder permissions and that the storage volume is mounted, then Retry. " + saved, False, diagnostic)
-    if "failed to bind" in lower or "binding port" in lower or "address already in use" in lower:
-        return DownloadFailure("torrent_port", "The torrent client could not open its listening port.", "Another torrent process may still be using the port. Wait for it to exit, then Retry. " + saved, True, diagnostic)
+    # A benign IPv6 warning must not override the actual process timeout/error.
+    # Only an actual address conflict is a busy lane, not unsupported IPv6.
+    port_busy = "address already in use" in lower or "address in use" in lower
+    if exit_code == 1 and port_busy:
+        return DownloadFailure("torrent_port", "The torrent client could not open its listening port.", "Reverb will wait and retry automatically when the torrent port is available. " + saved, True, diagnostic)
     if "unrecognized uri or unsupported protocol" in lower:
         return DownloadFailure("torrent_invalid", "The source is not a valid torrent file or supported download link.", "Search again for a valid release; the source may have returned an HTML error page instead of a torrent.", False, diagnostic)
     if timed_out or exit_code in (2, 5) or "bt-stop-timeout" in lower:
@@ -4778,6 +4789,8 @@ def _aria2_build_cmd(aria_input, dl_dir, extra_args=None):
         "--seed-time=0",
         "--bt-seed-unverified=false",
         "--enable-dht=true",
+        "--disable-ipv6=true",
+        "--enable-dht6=false",
         "--enable-peer-exchange=true",
         "--bt-enable-lpd=false",
         "--max-connection-per-server=4",
@@ -4794,7 +4807,75 @@ def _aria2_build_cmd(aria_input, dl_dir, extra_args=None):
     return cmd
 
 
+# One built-in torrent transfer at a time. HTTP/TorBox and post-processing do
+# not hold this lane; its ownership ends only after aria2 has really exited.
+_torrent_lane_cv = threading.Condition()
+_torrent_lane_queue = []
+_torrent_lane_owner = None
+_TORRENT_PORT_RETRY_DELAY = 5.0
+
+
+def _torrent_lane_acquire(d):
+    global _torrent_lane_owner
+    ticket = object()
+    last_position = None
+    with _torrent_lane_cv:
+        _torrent_lane_queue.append(ticket)
+        try:
+            while True:
+                _check_cancelled(d["id"])
+                if _torrent_lane_owner is None and _torrent_lane_queue[0] is ticket:
+                    _torrent_lane_queue.pop(0)
+                    _torrent_lane_owner = ticket
+                    return ticket
+                position = _torrent_lane_queue.index(ticket) + 1
+                if position != last_position:
+                    last_position = position
+                    update_download(d["id"], status="queued", error="", error_code="",
+                                    error_hint="", error_diagnostic="",
+                                    detail=f"Waiting for torrent slot · queue position {position}")
+                _torrent_lane_cv.wait(timeout=.25)
+        except BaseException:
+            _torrent_lane_queue.remove(ticket)
+            _torrent_lane_cv.notify_all()
+            raise
+
+
+def _torrent_lane_release(ticket):
+    global _torrent_lane_owner
+    with _torrent_lane_cv:
+        if _torrent_lane_owner is ticket:
+            _torrent_lane_owner = None
+            _torrent_lane_cv.notify_all()
+
+
 def _aria2_download(d, aria_input, dl_dir, extra_args=None):
+    ticket = _torrent_lane_acquire(d)
+    try:
+        while True:
+            _check_cancelled(d["id"])
+            update_download(d["id"], status="downloading", error="", error_code="",
+                            error_hint="", error_diagnostic="", detail="Starting/resuming torrent")
+            try:
+                return _aria2_download_once(d, aria_input, dl_dir, extra_args=extra_args)
+            except DownloadFailure as exc:
+                if exc.code != "torrent_port":
+                    raise
+                # The previous child has been reaped before this exception escapes.
+                # An external client can still own the port: keep saved data, wait
+                # without a subprocess, and retry automatically rather than fail.
+                update_download(d["id"], status="queued", error="", error_code="",
+                                error_hint="", error_diagnostic="",
+                                detail="Waiting for torrent port · retrying automatically")
+                ctrl = _current_ctrl()
+                if ctrl is not None:
+                    ctrl.cancel_event.wait(_TORRENT_PORT_RETRY_DELAY)
+                else:
+                    time.sleep(_TORRENT_PORT_RETRY_DELAY)
+    finally:
+        _torrent_lane_release(ticket)
+
+def _aria2_download_once(d, aria_input, dl_dir, extra_args=None):
     """Resume verified pieces, retain useful errors, and bound stalled/silent clients.
 
     Slow torrents making progress are NOT killed by a fixed two-hour deadline.

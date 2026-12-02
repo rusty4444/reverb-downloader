@@ -68,6 +68,7 @@ class _IsolatedEnvMixin:
             patch.object(app, "COVERS_DIR", self.cfg_dir / "covers"),
             patch.object(app, "TEMP_DIR", self.cfg_dir / "temp"),
             patch.object(app, "DEFAULT_LIBRARY", str(self.lib_dir)),
+            patch.object(app, "_abs_scan_and_match", return_value=None),
         ]
         for p in self._patches:
             p.start()
@@ -780,7 +781,7 @@ class StartupRecoveryAndQueueOwnershipTests(_IsolatedEnvMixin, unittest.TestCase
 
 class TorrentTorBoxAndAria2Tests(_IsolatedEnvMixin, unittest.TestCase):
     def test_app_version_bumped(self):
-        self.assertEqual(app.APP_VERSION, "0.5.2")
+        self.assertEqual(app.APP_VERSION, "0.5.3")
 
     def test_aria2_cmd_contains_resumable_flags(self):
         cmd = app._aria2_build_cmd("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", Path("/tmp/bt"))

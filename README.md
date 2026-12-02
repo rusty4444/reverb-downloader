@@ -218,6 +218,18 @@ until you replace it.
 - **Downloads still use aria2 with TorBox on.** That is expected in the first two modes for torrents TorBox has not
   cached. Choose **Every torrent** to send everything to TorBox.
 
+### Torrent waiting lane
+
+The built-in aria2 client runs one torrent transfer at a time. Other torrents show **Waiting for torrent slot** with a
+queue position and start automatically in arrival order when the current transfer exits. Conversion/placement and
+HTTP or TorBox transfers do not occupy this lane. Waiting jobs retain their saved pieces and progress, survive server
+restarts and can be deleted without starting a transfer.
+
+If an external process holds the torrent port, the front job shows **Waiting for torrent port** and retries every five
+seconds without requiring Retry. Genuine failures (bad torrents, dead swarms, storage errors and timeouts) still report
+errors rather than entering an endless retry loop. Previously failed `torrent_port` jobs are requeued on upgrade.
+IPv6 bind warnings no longer masquerade as port conflicts; the built-in client uses IPv4 to work on IPv6-disabled hosts.
+
 ### Download failures and diagnostics
 
 Failed queue entries show a plain-English reason, a suggested next step and expandable **Technical details**.

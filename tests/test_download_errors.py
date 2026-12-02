@@ -62,6 +62,7 @@ class DownloadErrorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              patch.object(app, '_aria2_build_cmd', return_value=[sys.executable, '-c', 'import time; time.sleep(20)']), \
              patch.object(app, '_TORRENT_METADATA_TIMEOUT', .05), \
+             patch.object(app, 'update_download'), \
              patch.object(app.subprocess, 'Popen', side_effect=spawn):
             start = time.monotonic()
             with self.assertRaises(app.DownloadFailure) as caught:
