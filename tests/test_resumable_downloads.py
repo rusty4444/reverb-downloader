@@ -275,6 +275,20 @@ class _RangeFixtureServer:
 
 
 class ResumableHTTPTests(_IsolatedEnvMixin, unittest.TestCase):
+    def test_same_length_resource_without_validator_is_not_spliced(self):
+        old = b'A' * (2 * 1024 * 1024)
+        new = b'B' * len(old)
+        files = {'/audio': {'data': old, 'truncate_after': [1024 * 1024, None]}}
+        with _RangeFixtureServer(files) as server:
+            dest = self.root / 'novalidator.mp3'
+            url = server.base_url + '/audio'
+            with self.assertRaises(RuntimeError):
+                app._stream_to_file(url, dest, 'test')
+            files['/audio']['data'] = new
+            app._stream_to_file(url, dest, 'test')
+            self.assertEqual(_sha256(dest.read_bytes()), _sha256(new))
+            self.assertIsNone(server.requests[-1]['range'])
+
     def test_midstream_interruption_and_range_resume_exact_hash_and_bytes(self):
         payload = bytes((i * 37) % 256 for i in range(200_000))
         files = {

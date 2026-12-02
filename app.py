@@ -266,6 +266,7 @@ def _has_resume_state(dl_id):
 
 def _place_file_atomic(src, dest):
     """Place src at dest non-destructively (preserving src in workspace) via atomic replace."""
+    _check_cancelled()
     src_p = Path(src)
     dest_p = Path(dest)
     dest_p.parent.mkdir(parents=True, exist_ok=True)
@@ -275,6 +276,7 @@ def _place_file_atomic(src, dest):
             os.link(str(src_p), str(tmp))
         except OSError:
             shutil.copy2(str(src_p), str(tmp))
+        _check_cancelled()
         os.replace(str(tmp), str(dest_p))
         return dest_p
     except Exception:
@@ -342,6 +344,14 @@ def init_db():
         cols = {r[1] for r in db.execute("PRAGMA table_info(downloads)")}
         if "torbox_id" not in cols:
             db.execute("ALTER TABLE downloads ADD COLUMN torbox_id TEXT NOT NULL DEFAULT ''")
+        for name, declaration in {
+            "error_code": "TEXT NOT NULL DEFAULT ''",
+            "error_hint": "TEXT NOT NULL DEFAULT ''",
+            "error_diagnostic": "TEXT NOT NULL DEFAULT ''",
+            "error_retryable": "INTEGER NOT NULL DEFAULT 1",
+        }.items():
+            if name not in cols:
+                db.execute(f"ALTER TABLE downloads ADD COLUMN {name} {declaration}")
         # Return any in-flight downloads from a previous run to queued so startup recovery resumes them
         # from their preserved workspace/checkpoints without resetting partial progress or touching failed rows.
         db.execute(
@@ -4568,6 +4578,111 @@ def _place_collection_book(d, author, group_title, files, tmp_dir, fmt):
     return first_path, first_fmt, total_bytes, detail
 
 
+class DownloadFailure(RuntimeError):
+    """Safe, actionable failure contract shared by web and app queue clients."""
+    def __init__(self, code, message, hint, retryable=True, diagnostic=""):
+        super().__init__(message)
+        self.code, self.hint, self.retryable = code, hint, retryable
+        self.diagnostic = _safe_download_diagnostic(diagnostic)
+
+
+def _safe_download_diagnostic(value):
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(value or ""))
+    text = re.sub(r"(?i)\b(?:https?|ftp|magnet):[^\s<>\"']+", "[URL redacted]", text)
+    text = re.sub(r"(?i)\b(?:token|api[_-]?key|password|authorization)\s*[=:]\s*[^\s,;]+", "[credential redacted]", text)
+    return " ".join(text.split())[:600]
+
+
+def _aria2_failure(exit_code, lines=(), *, timed_out=False, metadata=False, peers=None):
+    """Use aria2's documented exit code, not its misleading 'see log file' footer."""
+    useful = [line for line in lines if re.search(r"errorCode=|\[ERROR\]|Exception:|failed|denied|not enough|timed? ?out", line, re.I)
+              and not re.search(r"if there are any errors|see the log file|error occurred", line, re.I)]
+    diagnostic = " | ".join(useful[-4:]) or f"aria2 exited with code {exit_code}"
+    lower = diagnostic.lower()
+    saved = "Saved torrent pieces are kept. Retry continues after checking them."
+    if "no space left" in lower or exit_code == 9:
+        return DownloadFailure("disk_full", "Not enough disk space to finish the download.", "Free space on the config/download and audiobook library volumes, then Retry. " + saved, False, diagnostic)
+    if "permission denied" in lower or exit_code in (15, 16, 18):
+        return DownloadFailure("storage_access", "Cannot access the download folder.", "Check folder permissions and that the storage volume is mounted, then Retry. " + saved, False, diagnostic)
+    if "failed to bind" in lower or "binding port" in lower or "address already in use" in lower:
+        return DownloadFailure("torrent_port", "The torrent client could not open its listening port.", "Another torrent process may still be using the port. Wait for it to exit, then Retry. " + saved, True, diagnostic)
+    if "unrecognized uri or unsupported protocol" in lower:
+        return DownloadFailure("torrent_invalid", "The source is not a valid torrent file or supported download link.", "Search again for a valid release; the source may have returned an HTML error page instead of a torrent.", False, diagnostic)
+    if timed_out or exit_code in (2, 5) or "bt-stop-timeout" in lower:
+        if metadata:
+            return DownloadFailure("torrent_metadata_timeout", "Timed out waiting for torrent metadata.", "No peer supplied the torrent's file list in time. Retry later or choose a different release; an indexer's seeder count may be stale.", True, diagnostic)
+        if peers == 0:
+            return DownloadFailure("torrent_no_peers", "No torrent peers connected before the timeout.", "Retry later or choose another release. No connected peers does not prove the torrent has no seeds. " + saved, True, diagnostic)
+        return DownloadFailure("torrent_timeout", "The torrent stopped making progress or exceeded its time limit.", "The swarm may be slow or incomplete. Retry later or choose another release. " + saved, True, diagnostic)
+    table = {
+        3: ("source_missing", "The torrent or download link was not found.", "Search again for a current release; this link may have been removed.", False),
+        4: ("source_missing", "The download source repeatedly returned not found.", "Search again for a current release.", False),
+        6: ("network", "A network connection failed during the torrent download.", "Check the server's internet connection and firewall, then Retry. " + saved, True),
+        7: ("torrent_interrupted", "The torrent client stopped before the download finished.", "Retry to continue from saved pieces. If this repeats, check whether the server or torrent process is being stopped.", True),
+        8: ("resume_unsupported", "The remote server refused a partial download request.", "Try again or choose a different source. Reverb will not append incompatible bytes.", True),
+        10: ("torrent_checkpoint", "The torrent does not match its saved resume state.", "Keep the partial files and try the original release. Do not replace its torrent with a different one.", False),
+        11: ("torrent_duplicate", "The torrent client already has this file active.", "Wait for the existing transfer to finish before retrying.", True),
+        12: ("torrent_duplicate", "The torrent client already has this torrent active.", "Wait for the existing transfer to finish before retrying.", True),
+        13: ("torrent_file_exists", "An existing file prevented the torrent from starting.", "Check the saved download files; do not delete useful partial data unless you want to start over.", False),
+        14: ("storage_io", "The torrent client could not rename a file.", "Check free space, folder permissions and disk health, then Retry.", False),
+        17: ("storage_io", "A disk read or write failed.", "Check the storage volume and disk health before retrying. " + saved, False),
+        19: ("dns", "A download or tracker hostname could not be resolved.", "Check the server's DNS and internet connection, then Retry.", True),
+        22: ("source_response", "The source returned an invalid download response.", "Retry later or choose a different release.", True),
+        23: ("source_redirect", "The source redirected too many times.", "Search again or try a different source.", False),
+        24: ("source_auth", "The download source requires authorisation or rejected access.", "Check provider settings or choose a different release.", False),
+        25: ("torrent_invalid", "The source did not return a valid torrent file.", "The link may be an error page or blocked by the source. Search again or choose another release.", False),
+        26: ("torrent_invalid", "The torrent file is corrupt or incomplete.", "Search again for another release.", False),
+        27: ("magnet_invalid", "The magnet link is invalid.", "Search again for a valid release.", False),
+        28: ("torrent_client_config", "The installed torrent client rejected an option.", "Check the installed aria2 version and server logs; retrying the same configuration will not fix this.", False),
+        29: ("source_busy", "The download source is temporarily overloaded.", "Wait a few minutes, then Retry. " + saved, True),
+        32: ("torrent_integrity", "Downloaded data failed its integrity check.", "Retry to recheck and replace damaged pieces. If repeated, choose another release or check disk health.", True),
+    }
+    if exit_code in table:
+        code, message, hint, retryable = table[exit_code]
+        return DownloadFailure(code, message, hint, retryable, diagnostic)
+    return DownloadFailure("torrent_failed", "The torrent client failed before the download completed.", "Retry from saved pieces, or choose another release if the same error returns. See the diagnostic below for the client error.", True, diagnostic)
+
+
+def _download_failure_fields(exc, row):
+    """Persist public failure metadata without leaking source tokens/URLs."""
+    phase = "conversion" if row.get("status") == "converting" else "download"
+    if isinstance(exc, DownloadFailure):
+        failure = exc
+    else:
+        safe = _safe_download_diagnostic(exc)
+        lower = safe.lower()
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28 or "no space left" in lower:
+            failure = DownloadFailure("disk_full", "Not enough disk space to finish this job.", "Free space on the download and library volumes, then Retry. Saved inputs are retained.", False, safe)
+        elif isinstance(exc, PermissionError):
+            failure = DownloadFailure("storage_access", "Cannot read or write the download files.", "Check storage permissions and mounts, then Retry.", False, safe)
+        elif phase == "conversion":
+            failure = DownloadFailure("conversion_failed", "Audio conversion or final placement failed.", "Downloaded inputs are retained. Check free space and the diagnostic, then Retry to restart processing without fetching completed files again.", False, safe)
+        elif isinstance(exc, urllib.error.HTTPError) or re.search(r"HTTP (?:Error )?(?:401|403|404|429|5\d\d)", safe, re.I):
+            match = re.search(r"HTTP (?:Error )?(\d{3})", safe, re.I)
+            status = getattr(exc, "code", None) or (int(match.group(1)) if match else 0)
+            if status in (401, 403):
+                failure = DownloadFailure("source_auth", f"The download source refused access (HTTP {status}).", "Refresh the source by searching again, or check provider settings. A signed download link may have expired.", False, safe)
+            elif status == 404:
+                failure = DownloadFailure("source_missing", "The download link was not found (HTTP 404).", "Search again for a current release or choose another source.", False, safe)
+            else:
+                failure = DownloadFailure("source_busy", f"The download source returned HTTP {status}.", "Wait and Retry; the source may be rate-limiting requests or temporarily unavailable.", True, safe)
+        elif isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError)) or "timed out" in lower or "incomplete" in lower or "truncated" in lower:
+            failure = DownloadFailure("network", "The download connection was interrupted or incomplete.", "Check the server's internet connection, then Retry. Partial data is retained and resumed when the source supports it.", True, safe)
+        elif "no supported audio" in lower or "no audio files" in lower:
+            failure = DownloadFailure("no_audio", "This release contains no supported audiobook audio.", "Choose a different release. Retrying the same files will not add missing audio.", False, safe)
+        elif "torbox" in lower:
+            failure = DownloadFailure("torbox_failed", "TorBox could not complete this transfer.", "Check TorBox status, account limits and provider settings, then Retry. See the diagnostic for the provider's response.", True, safe)
+        else:
+            failure = DownloadFailure("download_failed", "The download could not be completed.", "Saved data is retained. Retry, or choose another source if the same error returns.", True, safe)
+    return {"status": "failed", "error": _safe_download_diagnostic(str(failure)),
+            "error_code": failure.code, "error_hint": failure.hint,
+            "error_retryable": int(failure.retryable), "error_diagnostic": failure.diagnostic,
+            "detail": f"Failed during {phase}"}
+
+_TORRENT_METADATA_TIMEOUT = 300
+_TORRENT_STALL_TIMEOUT = 900
+
+
 def _aria2_build_cmd(aria_input, dl_dir, extra_args=None):
     """Build a resumable, non-seeding aria2c command preserving control/metadata files."""
     cmd = [
@@ -4601,78 +4716,128 @@ def _aria2_build_cmd(aria_input, dl_dir, extra_args=None):
 
 
 def _aria2_download(d, aria_input, dl_dir, extra_args=None):
-    """Fetch a torrent into dl_dir with the built-in aria2c (resumable, no seeding).
+    """Resume verified pieces, retain useful errors, and bound stalled/silent clients.
 
-    Preserves .aria2 control files and .torrent metadata inside dl_dir on failure/interruption
-    so retry or server restart continues from verified pieces.
+    Slow torrents making progress are NOT killed by a fixed two-hour deadline.
+    Metadata has five minutes; a payload with no traffic/progress has fifteen.
     """
     Path(dl_dir).mkdir(parents=True, exist_ok=True)
     cmd = _aria2_build_cmd(aria_input, dl_dir, extra_args=extra_args)
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
     _register_proc(proc)
-    last_lines = []
-    last_emit = 0.0
-    start_ts = time.monotonic()
-    timeout = 7200
-    try:
-        for raw_line in proc.stdout:
-            _check_cancelled(d["id"])
-            if time.monotonic() - start_ts > timeout:
-                proc.terminate()
+    output = queue.Queue(maxsize=256)
+    reader_stop = threading.Event()
+
+    def _read_output():
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                while not reader_stop.is_set():
+                    try:
+                        output.put(raw, timeout=.2)
+                        break
+                    except queue.Full:
+                        continue
+                if reader_stop.is_set():
+                    break
+        finally:
+            while not reader_stop.is_set():
                 try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    proc.kill()
-                raise RuntimeError("Torrent download timed out")
-            line = raw_line.strip()
+                    output.put(None, timeout=.2)
+                    break
+                except queue.Full:
+                    continue
+
+    reader = threading.Thread(target=_read_output, daemon=True)
+    reader.start()
+    last_lines, error_lines = [], []
+    last_emit = 0.0
+    start_ts = last_progress = time.monotonic()
+    previous_bytes = 0
+    peers = None
+    metadata = str(aria_input).lower().startswith("magnet:")
+    try:
+        while True:
+            _check_cancelled(d["id"])
+            now = time.monotonic()
+            if metadata and now - start_ts > _TORRENT_METADATA_TIMEOUT:
+                raise _aria2_failure(2, error_lines or last_lines, timed_out=True,
+                                     metadata=True, peers=peers)
+            if not metadata and now - last_progress > _TORRENT_STALL_TIMEOUT:
+                raise _aria2_failure(2, error_lines or last_lines, timed_out=True, peers=peers)
+            try:
+                raw = output.get(timeout=.5)
+            except queue.Empty:
+                if proc.poll() is not None and not reader.is_alive():
+                    break
+                continue
+            if raw is None:
+                # A client that closes stdout but remains alive must still be bounded.
+                if proc.poll() is not None:
+                    break
+                reader_stop.wait(.1)
+                continue
+            line = raw.strip()
             if not line:
                 continue
             last_lines.append(line)
-            if len(last_lines) > 20:
-                last_lines.pop(0)
-            # Parse aria2c progress lines like: [#abc 123MiB/456MiB(27%) CN:12 SD:5 DL:4.2MiB ETA:1m12s]
+            last_lines = last_lines[-20:]
+            if re.search(r"errorCode=|\[ERROR\]|Exception:|failed|timed? ?out", line, re.I):
+                error_lines.append(line)
+                error_lines = error_lines[-20:]
             m_pct = re.search(r"\((\d{1,3})%\)", line)
             m_dl = re.search(r"DL:([^\s\]]+)", line)
             m_cn = re.search(r"CN:(\d+)", line)
             m_sd = re.search(r"SD:(\d+)", line)
             m_eta = re.search(r"ETA:([^\s\]]+)", line)
-            now = time.monotonic()
-            if m_pct and (now - last_emit >= 1.5):
-                last_emit = now
-                pct = min(99, max(0, int(m_pct.group(1))))
-                parts = [f"Downloading {pct}%"]
-                if m_dl:
-                    parts.append(f"{m_dl.group(1)}/s")
-                if m_sd and m_cn:
-                    seeders = int(m_sd.group(1))
-                    leechers = max(0, int(m_cn.group(1)) - seeders)
-                    parts.append(f"{seeders} seeders / {leechers} leechers")
-                elif m_sd:
-                    parts.append(f"{m_sd.group(1)} seeders")
-                elif m_cn:
-                    parts.append(f"{m_cn.group(1)} peers")
-                if m_eta:
-                    parts.append(f"~{m_eta.group(1)} left")
-                update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
-        proc.wait(timeout=60)
+            m_bytes = re.search(r"\s([\d.]+(?:[KMGT]i?)?B)/", line, re.I)
+            if m_cn:
+                peers = int(m_cn.group(1))
+            if m_pct and "[METADATA]" not in line and "CN:" in line:
+                if metadata:
+                    metadata = False
+                    last_progress = now
+                downloaded = _parse_size_bytes(m_bytes.group(1).replace("iB", "B")) if m_bytes else 0
+                rate = _parse_size_bytes(m_dl.group(1).replace("iB", "B")) if m_dl else 0
+                if downloaded > previous_bytes or rate > 0:
+                    previous_bytes = max(previous_bytes, downloaded)
+                    last_progress = now
+                if now - last_emit >= 1.5:
+                    last_emit = now
+                    pct = min(99, max(0, int(m_pct.group(1))))
+                    parts = [f"Downloading {pct}%"]
+                    if m_dl:
+                        parts.append(f"{m_dl.group(1)}/s")
+                    if m_sd and m_cn:
+                        seeds = int(m_sd.group(1))
+                        parts.append(f"{seeds} seeders / {max(0, int(m_cn.group(1)) - seeds)} leechers")
+                    elif m_sd:
+                        parts.append(f"{m_sd.group(1)} seeders")
+                    elif m_cn:
+                        parts.append(f"{peers} peers")
+                    if m_eta:
+                        parts.append(f"~{m_eta.group(1)} left")
+                    update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
+        proc.wait(timeout=5)
+        _check_cancelled(d["id"])
+        if proc.returncode != 0:
+            raise _aria2_failure(proc.returncode, error_lines or last_lines,
+                                 metadata=metadata, peers=peers)
     finally:
+        # Do not release workspace/worker ownership until the actual writer exits.
+        reader_stop.set()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        reader.join(timeout=2)
+        assert proc.stdout is not None
+        proc.stdout.close()
         _unregister_proc(proc)
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
-
-    _check_cancelled(d["id"])
-    if proc.returncode != 0:
-        err_tail = next((x for x in reversed(last_lines) if "error" in x.lower() or "timeout" in x.lower()), last_lines[-1] if last_lines else "aria2c failed")
-        raise RuntimeError("Torrent download failed: %s" % _safe_err_text(err_tail)[:240])
-
 
 def _torrent_fetch_stage(d, aria_input, aria_dir, torbox_dir, ctx):
     """Fill aria_dir or torbox_dir with the torrent's files: TorBox and/or aria2c, per Settings.
@@ -4962,7 +5127,8 @@ def enqueue_download(id, detail=None):
         ctrl = _DownloadControl(id)
         _dl_active[id] = ctrl
         det = detail or ("Queued (resuming)" if _has_resume_state(id) else "Queued")
-        update_download(id, status="queued", error="", detail=det)
+        update_download(id, status="queued", error="", error_code="", error_hint="",
+                        error_diagnostic="", error_retryable=1, detail=det)
         t = threading.Thread(target=process_download, args=(id, ctrl), daemon=True)
         t.start()
         return True
@@ -5042,7 +5208,7 @@ def process_download(id, _ctrl=None):
         pass
     except Exception as e:
         if not _ctrl.deleted and get_download(id) is not None:
-            update_download(id, status="failed", error=_safe_err_text(e)[:400], detail="Failed")
+            update_download(id, **_download_failure_fields(e, get_download(id) or {}))
     finally:
         _ctrl.force_kill_procs()
         _dl_tls.ctrl = None
@@ -5239,7 +5405,9 @@ def _http_download_resumable(url, dest, dl_id=None, label="", resource_key=None,
         saved_lm = (meta.get("last_modified") or "").strip()
         saved_total = meta.get("total_size")
         weak_only = bool(saved_etag.startswith("W/") and not saved_lm)
-        has_anchor = bool((saved_etag and not saved_etag.startswith("W/")) or saved_lm or (saved_total is not None) or exp_size)
+        # Size alone cannot establish identity: a changed resource can have the
+        # same byte count. Without an If-Range validator, restart this file safely.
+        has_anchor = bool((saved_etag and not saved_etag.startswith("W/")) or saved_lm)
         valid_partial = (
             psize > 0
             and meta.get("resource_key") == res_key
@@ -5620,6 +5788,13 @@ def _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=None, timeout=180
                         pass
         proc.wait(timeout=max(1, int(timeout - (time.monotonic() - start_ts))))
     finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
         _unregister_proc(proc)
         try:
             proc.stdout.close()
@@ -5811,7 +5986,9 @@ def _encode_chunks_parallel(src_audio, total_sec, target_kbps, chunk_dir, on_pro
         except Exception:
             pass
 
-    def _encode_one(idx, in_path, out_m4a):
+    owner = _current_ctrl()
+
+    def _encode_one_inner(idx, in_path, out_m4a):
         def _on_chunk_prog(_pct, cur_sec, _spd, _eta):
             with prog_lock:
                 if cur_sec > chunk_secs[idx]:
@@ -5824,6 +6001,7 @@ def _encode_chunks_parallel(src_audio, total_sec, target_kbps, chunk_dir, on_pro
             str(out_m4a),
         ]
         with _ENCODE_SEM:
+            _check_cancelled()
             rc, stderr = _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=_on_chunk_prog, timeout=3600)
         if rc != 0 or not out_m4a.exists():
             raise RuntimeError("ffmpeg chunk encode failed: %s" % (stderr.strip().splitlines() or ["unknown error"])[-1])
@@ -5834,6 +6012,16 @@ def _encode_chunks_parallel(src_audio, total_sec, target_kbps, chunk_dir, on_pro
                 chunk_secs[idx] = max(chunk_secs[idx], dur)
         _emit_aggregate(force=True)
         return out_m4a
+
+    def _encode_one(idx, in_path, out_m4a):
+        # Pool threads do not inherit thread-local cancellation/process ownership.
+        previous = _current_ctrl()
+        _dl_tls.ctrl = owner
+        try:
+            _check_cancelled()
+            return _encode_one_inner(idx, in_path, out_m4a)
+        finally:
+            _dl_tls.ctrl = previous
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(seg_files)) as pool:
         futs = [pool.submit(_encode_one, i, seg_files[i], m4a_files[i]) for i in range(len(seg_files))]
@@ -5887,6 +6075,8 @@ def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapt
                 m4a_chunks = _encode_chunks_parallel(
                     src_mp3, total_sec, target_kbps, chunk_dir, on_progress=on_progress
                 )
+            except _DownloadCancelled:
+                raise
             except Exception:
                 # Fall back to single-pass encode if chunked split/encode fails
                 m4a_chunks = None
@@ -7540,7 +7730,7 @@ let lastListFingerprint = null;
 function renderDownloadsList() {
   const el = $('#dlList'); if (!el) return;
   const items = state.downloads;
-  const fingerprint = JSON.stringify(items.map(d => [d.id, d.status, d.detail, d.progress_pct, d.size_bytes, d.path ? 1 : 0, d.error || '']));
+  const fingerprint = JSON.stringify(items.map(d => [d.id, d.status, d.detail, d.progress_pct, d.size_bytes, d.path ? 1 : 0, d.error || '', d.error_code || '', d.error_hint || '', d.error_diagnostic || '']));
   if (fingerprint === lastListFingerprint) return;
   lastListFingerprint = fingerprint;
   if (!items.length) { el.innerHTML = `<div class="empty"><img src="/logo.svg" alt=""><h2>No downloads yet</h2><p class="muted">Search a book and download it.</p></div>`; return; }
@@ -7555,6 +7745,8 @@ function renderDownloadsList() {
         <div class="a">${ago}${d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : ''}${d.detail && d.detail !== 'Done' ? ' · ' + escapeHtml(d.detail) : ''}</div>
         ${bar}
         ${d.error ? `<div class="a" style="color:var(--red)">${escapeHtml(d.error)}</div>` : ''}
+        ${d.status === 'failed' && d.error_hint ? `<div class="a">${escapeHtml(d.error_hint)}</div>` : ''}
+        ${d.status === 'failed' && d.error_diagnostic ? `<details class="a"><summary>Technical details (${escapeHtml(d.error_code || 'download_failed')})</summary><div style="overflow-wrap:anywhere">${escapeHtml(d.error_diagnostic)}</div></details>` : ''}
         ${d.status === 'done' && d.path ? (d.format === 'm4b' || d.format === 'mp3' ? `<audio controls style="margin-top:8px;height:34px" src="/api/downloads/${escapeHtml(d.id)}/play" preload="none"></audio>` : `<a class="btn secondary" style="margin-top:8px;padding:6px 12px;font-size:0.8rem;display:inline-block" href="/api/downloads/${escapeHtml(d.id)}/play" target="_blank">Open file</a>`) : ''}
       </div>
       <div class="right">

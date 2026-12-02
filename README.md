@@ -218,6 +218,23 @@ until you replace it.
 - **Downloads still use aria2 with TorBox on.** That is expected in the first two modes for torrents TorBox has not
   cached. Choose **Every torrent** to send everything to TorBox.
 
+### Download failures and diagnostics
+
+Failed queue entries show a plain-English reason, a suggested next step and expandable **Technical details**.
+Torrent errors distinguish invalid links/torrent files, metadata timeouts, disconnected peers, DNS/network failures,
+full or inaccessible storage, integrity checks and interrupted transfers. Signed URLs and credentials are redacted.
+
+Large torrents are no longer stopped simply because two hours have elapsed. Reverb allows five minutes to obtain
+magnet metadata and fifteen minutes without payload progress before reporting a stalled transfer. aria2 may also
+stop an inactive swarm earlier. A slow transfer that continues receiving data can keep running.
+
+**Retry** keeps saved data, but cannot create missing peers or repair a dead source. If a release repeatedly stalls,
+try it later or choose another release. Storage, permission and invalid-source errors need the indicated problem fixed
+before retrying. Reverb does not endlessly auto-retry failed jobs.
+
+API queue records retain `error` and `detail` for existing clients and add `error_code`, `error_hint`,
+`error_diagnostic` and `error_retryable` (1 for a potentially transient failure, 0 when intervention is needed).
+
 ### Resumable downloads, Retry and restarts
 
 Each active or failed download keeps its working files and checkpoints in a per-download folder inside your config directory
@@ -231,8 +248,9 @@ Each active or failed download keeps its working files and checkpoints in a per-
 - **Cleanup.** Working files and checkpoints are preserved across failures and restarts, and are deleted automatically
   when a download finishes cleanly or when you delete the download.
 - **HTTP and chapter downloads.** Transfers resume with HTTP `Range` requests and `If-Range` / `ETag` / `Last-Modified`
-  and length validation. If a server does not support `Range`, ignores it with `200 OK`, or the remote file/URL changes,
-  Reverb safely restarts that file from byte 0 instead of splicing mismatched bytes. Multi-chapter books checkpoint each
+  and length validation. If a server does not support `Range`, ignores it with `200 OK`, omits a usable identity
+  validator, or the remote file/URL changes, Reverb safely restarts that file from byte 0 instead of splicing mismatched
+  bytes. Multi-chapter books checkpoint each
   completed chapter so earlier chapters are not re-downloaded while an interrupted chapter resumes.
 - **Torrents (aria2c and TorBox).** Built-in `aria2c` keeps its payload files, `.aria2` control files and saved `.torrent`
   metadata in the download workspace and verifies piece integrity on resume (`--continue`, `--check-integrity`,
