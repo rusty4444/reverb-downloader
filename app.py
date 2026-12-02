@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -92,6 +92,205 @@ TIMEOUT = 60
 _CPU_COUNT = os.cpu_count() or 4
 _ENCODE_WORKERS = max(2, min(8, int(os.environ.get("REVERB_ENCODE_WORKERS", str(max(2, _CPU_COUNT - 2))))))
 _ENCODE_SEM = threading.Semaphore(_ENCODE_WORKERS)
+
+
+# ---------------------------------------------------------------------------
+# Download workspace, checkpoint state, ownership & cancellation
+# ---------------------------------------------------------------------------
+
+class _DownloadCancelled(Exception):
+    """Raised inside a worker when its download is explicitly deleted/cancelled."""
+
+
+class _DownloadControl:
+    def __init__(self, dl_id):
+        self.dl_id = dl_id
+        self.cancel_event = threading.Event()
+        self.done_event = threading.Event()
+        self.deleted = False
+        self._lock = threading.Lock()
+        self._procs = set()
+
+    def add_proc(self, proc):
+        with self._lock:
+            self._procs.add(proc)
+            cancelled = self.cancel_event.is_set()
+        if cancelled:
+            self._terminate_proc(proc)
+
+    def remove_proc(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    @staticmethod
+    def _terminate_proc(proc):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _kill_proc(proc):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+
+    def cancel(self, deleted=False):
+        with self._lock:
+            if deleted:
+                self.deleted = True
+            self.cancel_event.set()
+            procs = list(self._procs)
+        for proc in procs:
+            self._terminate_proc(proc)
+
+    def force_kill_procs(self):
+        with self._lock:
+            procs = list(self._procs)
+        for proc in procs:
+            self._kill_proc(proc)
+
+
+_dl_lock = threading.Lock()
+_dl_active = {}  # dl_id -> _DownloadControl
+_dl_tls = threading.local()
+
+
+def _current_ctrl():
+    return getattr(_dl_tls, "ctrl", None)
+
+
+def _check_cancelled(dl_id=None):
+    ctrl = _current_ctrl()
+    if ctrl is not None and (dl_id is None or ctrl.dl_id == dl_id):
+        if ctrl.cancel_event.is_set():
+            raise _DownloadCancelled("Download cancelled")
+        return
+    if dl_id is not None:
+        with _dl_lock:
+            c = _dl_active.get(dl_id)
+            if c is not None and c.cancel_event.is_set():
+                raise _DownloadCancelled("Download cancelled")
+
+
+def _register_proc(proc):
+    ctrl = _current_ctrl()
+    if ctrl is not None:
+        ctrl.add_proc(proc)
+
+
+def _unregister_proc(proc):
+    ctrl = _current_ctrl()
+    if ctrl is not None:
+        ctrl.remove_proc(proc)
+
+
+def _dl_workspace(dl_id):
+    return TEMP_DIR / id_dir(dl_id)
+
+
+def _cleanup_workspace(dl_id):
+    shutil.rmtree(_dl_workspace(dl_id), ignore_errors=True)
+
+
+def _url_hash(url):
+    return hashlib.sha256(str(url or "").encode("utf-8", "replace")).hexdigest()
+
+
+def _safe_err_text(err):
+    """Sanitize error messages so signed URLs / tokens / query secrets are never logged or stored."""
+    text = str(err or "")
+    text = re.sub(r"(https?://)([^/\s@]+@)?([^\s/?#]+)([^\s]*)", r"\1\3/<redacted>", text)
+    text = re.sub(
+        r"([?&](?:token|key|api_?key|sig|signature|auth|expires|x-amz-[^=]+)=)[^&\s]+",
+        r"\1<redacted>",
+        text,
+        flags=re.I,
+    )
+    return text
+
+
+def _read_json(path):
+    try:
+        p = Path(path)
+        if not p.exists():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_atomic(path, data):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _load_dl_state(tmp_dir):
+    return _read_json(Path(tmp_dir) / "state.json")
+
+
+def _save_dl_state(tmp_dir, state):
+    _write_json_atomic(Path(tmp_dir) / "state.json", state)
+
+
+def _update_dl_state(tmp_dir, **updates):
+    state = _load_dl_state(tmp_dir)
+    state.update(updates)
+    _save_dl_state(tmp_dir, state)
+    return state
+
+
+def _has_resume_state(dl_id):
+    ws = _dl_workspace(dl_id)
+    if not ws.is_dir():
+        return False
+    try:
+        return any(ws.iterdir())
+    except OSError:
+        return False
+
+
+def _place_file_atomic(src, dest):
+    """Place src at dest non-destructively (preserving src in workspace) via atomic replace."""
+    src_p = Path(src)
+    dest_p = Path(dest)
+    dest_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest_p.with_name(f".{dest_p.name}.{uuid.uuid4().hex[:8]}.reverb.tmp")
+    try:
+        try:
+            os.link(str(src_p), str(tmp))
+        except OSError:
+            shutil.copy2(str(src_p), str(tmp))
+        os.replace(str(tmp), str(dest_p))
+        return dest_p
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _prepare_clean_dir(path):
+    """Recreate a scratch directory (e.g. conversion or extraction output) from scratch."""
+    p = Path(path)
+    shutil.rmtree(p, ignore_errors=True)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
 
 # ---------------------------------------------------------------------------
 # Database
@@ -143,16 +342,36 @@ def init_db():
         cols = {r[1] for r in db.execute("PRAGMA table_info(downloads)")}
         if "torbox_id" not in cols:
             db.execute("ALTER TABLE downloads ADD COLUMN torbox_id TEXT NOT NULL DEFAULT ''")
-        # Mark any in-flight downloads from a previous container run as failed so Retry is available
+        # Return any in-flight downloads from a previous run to queued so startup recovery resumes them
+        # from their preserved workspace/checkpoints without resetting partial progress or touching failed rows.
         db.execute(
-            "UPDATE downloads SET status='failed', detail='Interrupted by restart — click Retry', "
-            "updated_at=? WHERE status IN ('queued', 'downloading', 'converting')",
+            "UPDATE downloads SET status='queued', error='', "
+            "detail='Queued to resume after restart', updated_at=? "
+            "WHERE status IN ('downloading', 'converting')",
             (now_iso(),),
         )
-    # Clean up orphaned temp chunk folders left behind by restarts
+        rows = db.execute("SELECT id, status FROM downloads").fetchall()
+        recoverable = [
+            r[0] for r in db.execute(
+                "SELECT id FROM downloads WHERE status='queued' ORDER BY created_at ASC"
+            ).fetchall()
+        ]
+    keep_ids = {rid for rid, st in rows if st in ("queued", "downloading", "converting", "failed")}
+    # Clean up transient ffmpeg chunk scratch folders left behind by restarts
     for p in TEMP_DIR.glob("chunks-*"):
         if p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
+    # Clean up workspaces belonging only to deleted or already-completed downloads; preserve all
+    # queued/downloading/converting/failed workspaces for resume/retry.
+    with _dl_lock:
+        active_ids = set(_dl_active.keys())
+    for p in TEMP_DIR.glob("dl-*"):
+        if not p.is_dir():
+            continue
+        rid = p.name[3:]
+        if rid not in keep_ids and rid not in active_ids:
+            shutil.rmtree(p, ignore_errors=True)
+    return recoverable
 
 
 def db_connect():
@@ -440,7 +659,7 @@ def install_update(version="", force=False):
         active = _active_downloads()
         if active and not force:
             raise UpdateError(f"{active} download(s) still running. Wait for them to finish, or update anyway "
-                              "(they will need a Retry).", 409)
+                              "(they will resume automatically after restart).", 409)
         info = check_for_update(force=True)
         if info["error"] and not info["releases"]:
             raise UpdateError(info["error"], 502)
@@ -719,6 +938,10 @@ def get_download(id):
 
 
 def delete_download(id):
+    with _dl_lock:
+        ctrl = _dl_active.get(id)
+        if ctrl is not None:
+            ctrl.cancel(deleted=True)
     d = get_download(id)
     if d and str(d.get("torbox_id") or "").strip():
         threading.Thread(target=torbox_forget, args=(d,), daemon=True).start()
@@ -737,6 +960,14 @@ def delete_download(id):
                     break
         except Exception:
             pass
+    if ctrl is not None:
+        if not ctrl.done_event.wait(1.0):
+            ctrl.force_kill_procs()
+            ctrl.done_event.wait(2.0)
+        if ctrl.done_event.is_set():
+            _cleanup_workspace(id)
+    else:
+        _cleanup_workspace(id)
     return True
 
 
@@ -1956,6 +2187,7 @@ class _IRCClient:
         self._joined = threading.Event()
         self._online_nicks = set()
         self._dcc_queue = queue.Queue()
+        self._dcc_accept_queue = queue.Queue()
         self._stop = False
         self._reader = None
 
@@ -2069,6 +2301,18 @@ class _IRCClient:
                     "ts": time.monotonic(),
                 }
                 self._dcc_queue.put(offer)
+            return
+        if "DCC ACCEPT" in line:
+            m = re.search(r'DCC ACCEPT\s+(?:"([^"]+)"|(\S+))\s+(\d+)\s+(\d+)', line)
+            if m:
+                sender = line[1:].split("!", 1)[0] if line.startswith(":") else ""
+                self._dcc_accept_queue.put({
+                    "sender": sender,
+                    "filename": m.group(1) or m.group(2),
+                    "port": int(m.group(3)),
+                    "pos": int(m.group(4)),
+                    "ts": time.monotonic(),
+                })
 
     def ensure_connected(self, cfg):
         key = self._cfg_tuple(cfg)
@@ -2124,6 +2368,40 @@ class _IRCClient:
             except queue.Empty:
                 break
 
+    def _drain_dcc_accept_queue(self):
+        while True:
+            try:
+                self._dcc_accept_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def request_dcc_resume(self, sender, filename, port, pos, timeout=4.0):
+        """Request CTCP DCC RESUME and wait briefly for a matching DCC ACCEPT."""
+        if not sender or pos <= 0:
+            return False
+        fname_arg = f'"{filename}"' if any(ch.isspace() for ch in str(filename)) else str(filename)
+        with self._op_lock:
+            if not self._connected.is_set() or not self._sock:
+                return False
+            self._drain_dcc_accept_queue()
+            try:
+                self._send_raw(f"PRIVMSG {sender} :\x01DCC RESUME {fname_arg} {int(port)} {int(pos)}\x01")
+            except Exception:
+                return False
+            deadline = time.monotonic() + float(timeout)
+            while time.monotonic() < deadline:
+                rem = max(0.1, deadline - time.monotonic())
+                try:
+                    acc = self._dcc_accept_queue.get(timeout=min(0.5, rem))
+                except queue.Empty:
+                    if not self._connected.is_set() or not self._sock:
+                        return False
+                    continue
+                if acc.get("port") == int(port) and acc.get("pos") == int(pos):
+                    if not acc.get("sender") or acc["sender"].lower() == sender.lower():
+                        return True
+            return False
+
     def request_dcc(self, cfg, message, timeout=IRC_SEARCH_TIMEOUT):
         """Send PRIVMSG to channel and wait for a DCC SEND offer."""
         with self._op_lock:
@@ -2170,17 +2448,25 @@ def _dcc_download_bytes(offer, timeout=60):
     return data
 
 
-def _dcc_download_file(offer, dest_path, dl_id=None, label="Downloading", timeout=120):
+def _dcc_download_file(offer, dest_path, dl_id=None, label="Downloading", timeout=120, start_offset=0):
+    dest_p = Path(dest_path)
+    part_p = dest_p.with_name(dest_p.name + ".part")
     ip = ".".join(str((offer["longip"] >> (8 * i)) & 0xFF) for i in range(3, -1, -1))
-    size = offer["size"]
+    size = int(offer["size"] or 0)
+    offset = int(start_offset or 0)
+    if offset > 0 and (not part_p.exists() or part_p.stat().st_size != offset):
+        offset = 0
     conn = socket.create_connection((ip, offer["port"]), timeout=timeout)
     conn.settimeout(60)
-    received = 0
+    received = offset
     last_emit = 0.0
+    mode = "ab" if offset > 0 else "wb"
     try:
-        with open(dest_path, "wb") as f:
-            while received < size:
-                chunk = conn.recv(min(65536, size - received))
+        with open(part_p, mode) as f:
+            while not size or received < size:
+                _check_cancelled(dl_id)
+                to_read = min(65536, size - received) if size else 65536
+                chunk = conn.recv(to_read)
                 if not chunk:
                     break
                 f.write(chunk)
@@ -2197,9 +2483,11 @@ def _dcc_download_file(offer, dest_path, dl_id=None, label="Downloading", timeou
                     update_download(dl_id, progress_pct=pct, detail=detail)
     finally:
         conn.close()
+    _check_cancelled(dl_id)
     if size and received < size:
         raise RuntimeError("Incomplete DCC transfer (%d/%d bytes)" % (received, size))
-    return dest_path
+    os.replace(str(part_p), str(dest_p))
+    return dest_p
 
 
 def _split_author_title(name):
@@ -2454,17 +2742,67 @@ def _download_irc(d):
     if not trigger:
         raise RuntimeError("No IRC trigger or source URL for %s" % d["title"])
 
-    tmp_dir = TEMP_DIR / id_dir(d["id"])
+    tmp_dir = _dl_workspace(d["id"])
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    try:
+    state = _load_dl_state(tmp_dir)
+    trig_hash = _url_hash(trigger)
+
+    dl_path = None
+    if (
+        state.get("transfer_complete")
+        and state.get("trigger_hash") == trig_hash
+        and state.get("dcc_file")
+        and isinstance(state.get("dcc_size"), int)
+    ):
+        cand = tmp_dir / state["dcc_file"]
+        if cand.exists() and cand.stat().st_size == state["dcc_size"]:
+            dl_path = cand
+
+    if dl_path is None:
         if trigger.startswith("!"):
             cfg = get_settings()["irc"]
             update_download(d["id"], detail="Requesting file from IRC bot…")
             offer = _irc_client.request_dcc(cfg, trigger, timeout=IRC_DCC_TIMEOUT)
             raw_name = sanitize_filename(Path(offer["filename"]).name or "download.bin")
             dl_path = tmp_dir / raw_name
-            update_download(d["id"], detail="Downloading via DCC")
-            _dcc_download_file(offer, dl_path, d["id"], "Downloading")
+            part_p = dl_path.with_name(dl_path.name + ".part")
+            offer_size = int(offer.get("size") or 0)
+            start_offset = 0
+            label = "Downloading"
+            if (
+                offer_size > 0
+                and part_p.exists()
+                and state.get("trigger_hash") == trig_hash
+                and state.get("dcc_file") == raw_name
+                and state.get("dcc_size") == offer_size
+            ):
+                psize = part_p.stat().st_size
+                if 0 < psize < offer_size:
+                    update_download(d["id"], detail="Requesting DCC offset resume…")
+                    if _irc_client.request_dcc_resume(offer.get("sender", ""), offer["filename"], offer["port"], psize):
+                        start_offset = psize
+                        label = "Resuming via DCC"
+                        update_download(d["id"], detail="Resuming via DCC")
+                    else:
+                        label = "Downloading via DCC (offset resume unsupported; restarting)"
+                        update_download(d["id"], detail=label)
+            if start_offset == 0 and label == "Downloading":
+                update_download(d["id"], detail="Downloading via DCC")
+            _update_dl_state(
+                tmp_dir,
+                transfer_complete=False,
+                trigger_hash=trig_hash,
+                dcc_file=raw_name,
+                dcc_size=offer_size,
+            )
+            _dcc_download_file(offer, dl_path, d["id"], label, start_offset=start_offset)
+            _update_dl_state(
+                tmp_dir,
+                transfer_complete=True,
+                trigger_hash=trig_hash,
+                dcc_file=raw_name,
+                dcc_size=dl_path.stat().st_size,
+            )
         else:
             path_part = urllib.parse.urlparse(trigger).path
             ext_m = re.search(r"\.([a-z0-9]{2,5})$", path_part, re.I)
@@ -2472,118 +2810,136 @@ def _download_irc(d):
             dl_path = tmp_dir / f"source.{ext}"
             update_download(d["id"], detail="Downloading")
             _stream_to_file(trigger, dl_path, d["id"], "Downloading")
+            _update_dl_state(
+                tmp_dir,
+                transfer_complete=True,
+                trigger_hash=trig_hash,
+                dcc_file=dl_path.name,
+                dcc_size=dl_path.stat().st_size,
+            )
 
-        ext = dl_path.suffix.lower()
-        fmt = _dl_format(d)
+    _check_cancelled(d["id"])
+    ext = dl_path.suffix.lower()
+    fmt = _dl_format(d)
 
-        # Case 1: Archive (.zip / .rar / .7z) containing audio files (e.g. multi-part MP3 audiobook)
-        if ext in _IRC_ARCHIVE_EXTS:
-            extract_dir = tmp_dir / "extracted"
-            extract_dir.mkdir(parents=True, exist_ok=True)
-            extracted_ok = False
-            if ext == ".zip" and zipfile.is_zipfile(dl_path):
-                with zipfile.ZipFile(dl_path) as zf:
-                    zf.extractall(extract_dir)
-                extracted_ok = True
-            elif shutil.which("unar"):
-                r = subprocess.run(
-                    ["unar", "-q", "-o", str(extract_dir), str(dl_path)],
-                    capture_output=True, text=True, timeout=600,
-                )
-                extracted_ok = (r.returncode == 0)
-            audio_files = sorted(
-                [p for p in extract_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
-                key=_natural_sort_key,
-            ) if extracted_ok else []
-            if audio_files:
-                if len(audio_files) == 1 and audio_files[0].suffix.lower() in (".m4b", ".m4a"):
-                    _verify_audio(audio_files[0])
-                    out_path = book_output_path(d["author"], d["title"], "m4b")
-                    shutil.move(str(audio_files[0]), str(out_path))
-                    lib_size = Path(out_path).stat().st_size
-                    update_download(d["id"], status="done", path=str(out_path),
-                                    size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
-                    return
-                if len(audio_files) > 1:
-                    # Multi-file archive already has per-chapter audio files — move directly into
-                    # <Author>/<Title>/ without re-encoding (Audiobookshelf reads them natively).
-                    book_dir = book_output_path(d["author"], d["title"], "mp3").parent
-                    total_bytes = 0
-                    first_out = None
-                    for idx, af in enumerate(audio_files, 1):
-                        dest_name = sanitize_filename(af.name)
-                        dest = book_dir / dest_name
-                        if dest.exists():
-                            dest = book_dir / f"{idx:03d} - {dest_name}"
-                        shutil.move(str(af), str(dest))
-                        total_bytes += dest.stat().st_size
-                        if first_out is None:
-                            first_out = dest
-                    first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
-                    update_download(d["id"], status="done", path=str(first_out),
-                                    size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
-                                    progress_pct=100, format=first_fmt)
-                    return
-                # Single audio file extracted from archive — handle via single-file path below
-                dl_path = audio_files[0]
-                ext = dl_path.suffix.lower()
-
-        # Case 2: Direct M4B / M4A audiobook
-        if ext in (".m4b", ".m4a"):
-            _verify_audio(dl_path)
-            out_path = book_output_path(d["author"], d["title"], "m4b")
-            shutil.move(str(dl_path), str(out_path))
-            lib_size = Path(out_path).stat().st_size
-            update_download(d["id"], status="done", path=str(out_path),
-                            size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
-            return
-
-        # Case 3: Direct MP3 audiobook — only chapter & convert to M4B if it has no embedded chapters
-        if ext == ".mp3":
-            _verify_audio(dl_path)
-            total = _probe_duration(dl_path)
-            embedded = _embedded_chapter_boundaries(dl_path)
-            has_chapters = bool(embedded and (not total or embedded[-1] <= total * 1.15))
-            if fmt == "m4b" and not has_chapters:
-                tmp_m4b = tmp_dir / "out.m4b"
-                update_download(d["id"], status="converting", detail="Detecting chapters", progress_pct=0)
-                chapters = _detect_chapters(dl_path, total_sec=total)
-                base_label = f"Converting to M4B ({len(chapters) + 1} chapters)" if chapters else "Converting to M4B"
-                def _on_mp3_prog(pct, cur_sec, speed_str, eta):
-                    parts = [base_label]
-                    if pct is not None: parts.append(f"{pct}%")
-                    if speed_str: parts.append(speed_str)
-                    if eta is not None: parts.append(_fmt_eta(eta))
-                    update_download(d["id"], status="converting", detail=" · ".join(parts), progress_pct=pct)
-                _convert_to_m4b(dl_path, d["title"], d["author"], d.get("narrator", ""),
-                                d.get("cover_url", ""), tmp_m4b, chapters=chapters, on_progress=_on_mp3_prog)
-                _verify_audio(tmp_m4b)
+    # Case 1: Archive (.zip / .rar / .7z) containing audio files (e.g. multi-part MP3 audiobook)
+    if ext in _IRC_ARCHIVE_EXTS:
+        extract_dir = _prepare_clean_dir(tmp_dir / "extracted")
+        extracted_ok = False
+        if ext == ".zip" and zipfile.is_zipfile(dl_path):
+            with zipfile.ZipFile(dl_path) as zf:
+                zf.extractall(extract_dir)
+            extracted_ok = True
+        elif shutil.which("unar"):
+            r = subprocess.run(
+                ["unar", "-q", "-o", str(extract_dir), str(dl_path)],
+                capture_output=True, text=True, timeout=600,
+            )
+            extracted_ok = (r.returncode == 0)
+        audio_files = sorted(
+            [p for p in extract_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
+            key=_natural_sort_key,
+        ) if extracted_ok else []
+        if audio_files:
+            if len(audio_files) == 1 and audio_files[0].suffix.lower() in (".m4b", ".m4a"):
+                _verify_audio(audio_files[0])
                 out_path = book_output_path(d["author"], d["title"], "m4b")
-                shutil.move(str(tmp_m4b), str(out_path))
+                _place_file_atomic(audio_files[0], out_path)
                 lib_size = Path(out_path).stat().st_size
-                done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
                 update_download(d["id"], status="done", path=str(out_path),
-                                size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
+                                size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
+                _cleanup_workspace(d["id"])
                 return
-            out_path = book_output_path(d["author"], d["title"], "mp3")
-            shutil.move(str(dl_path), str(out_path))
-            lib_size = Path(out_path).stat().st_size
-            done_detail = f"Done ({len(embedded) + 1} chapters)" if has_chapters else "Done"
-            update_download(d["id"], status="done", path=str(out_path),
-                            size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
-            return
+            if len(audio_files) > 1:
+                # Multi-file archive already has per-chapter audio files — place non-destructively into
+                # <Author>/<Title>/ without re-encoding (Audiobookshelf reads them natively).
+                book_dir = book_output_path(d["author"], d["title"], "mp3").parent
+                placements = []
+                used_names = set()
+                first_out = None
+                for idx, af in enumerate(audio_files, 1):
+                    dest_name = sanitize_filename(af.name)
+                    if dest_name.lower() in used_names:
+                        dest_name = f"{idx:03d} - {dest_name}"
+                    used_names.add(dest_name.lower())
+                    dest = book_dir / dest_name
+                    placements.append((af, dest))
+                    if first_out is None:
+                        first_out = dest
+                total_bytes = 0
+                for src_p, dest in placements:
+                    _check_cancelled(d["id"])
+                    _place_file_atomic(src_p, dest)
+                    total_bytes += Path(dest).stat().st_size
+                first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
+                update_download(d["id"], status="done", path=str(first_out),
+                                size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
+                                progress_pct=100, format=first_fmt)
+                _cleanup_workspace(d["id"])
+                return
+            # Single audio file extracted from archive — handle via single-file path below
+            dl_path = audio_files[0]
+            ext = dl_path.suffix.lower()
 
-        # Case 4: Ebook or other file (.epub, .pdf, .mobi, .zip, etc.)
-        out_ext = ext.lstrip(".") or "bin"
-        if out_ext in ("html", "txt") and dl_path.stat().st_size < 100:
-            raise RuntimeError("Source returned too little data (%d bytes)" % dl_path.stat().st_size)
-        out_path = book_output_path(d["author"], d["title"], out_ext)
-        shutil.move(str(dl_path), str(out_path))
+    # Case 2: Direct M4B / M4A audiobook
+    if ext in (".m4b", ".m4a"):
+        _verify_audio(dl_path)
+        out_path = book_output_path(d["author"], d["title"], "m4b")
+        _place_file_atomic(dl_path, out_path)
         lib_size = Path(out_path).stat().st_size
         update_download(d["id"], status="done", path=str(out_path),
-                        size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
+        _cleanup_workspace(d["id"])
+        return
+
+    # Case 3: Direct MP3 audiobook — only chapter & convert to M4B if it has no embedded chapters
+    if ext == ".mp3":
+        _verify_audio(dl_path)
+        total = _probe_duration(dl_path)
+        embedded = _embedded_chapter_boundaries(dl_path)
+        has_chapters = bool(embedded and (not total or embedded[-1] <= total * 1.15))
+        if fmt == "m4b" and not has_chapters:
+            conv_dir = _prepare_clean_dir(tmp_dir / "conv")
+            tmp_m4b = conv_dir / "out.m4b"
+            update_download(d["id"], status="converting", detail="Detecting chapters", progress_pct=0)
+            chapters = _detect_chapters(dl_path, total_sec=total)
+            base_label = f"Converting to M4B ({len(chapters) + 1} chapters)" if chapters else "Converting to M4B"
+            def _on_mp3_prog(pct, cur_sec, speed_str, eta):
+                parts = [base_label]
+                if pct is not None: parts.append(f"{pct}%")
+                if speed_str: parts.append(speed_str)
+                if eta is not None: parts.append(_fmt_eta(eta))
+                update_download(d["id"], status="converting", detail=" · ".join(parts), progress_pct=pct)
+            _convert_to_m4b(dl_path, d["title"], d["author"], d.get("narrator", ""),
+                            d.get("cover_url", ""), tmp_m4b, chapters=chapters, on_progress=_on_mp3_prog, work_dir=conv_dir)
+            _verify_audio(tmp_m4b)
+            out_path = book_output_path(d["author"], d["title"], "m4b")
+            _place_file_atomic(tmp_m4b, out_path)
+            lib_size = Path(out_path).stat().st_size
+            done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
+            update_download(d["id"], status="done", path=str(out_path),
+                            size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
+            _cleanup_workspace(d["id"])
+            return
+        out_path = book_output_path(d["author"], d["title"], "mp3")
+        _place_file_atomic(dl_path, out_path)
+        lib_size = Path(out_path).stat().st_size
+        done_detail = f"Done ({len(embedded) + 1} chapters)" if has_chapters else "Done"
+        update_download(d["id"], status="done", path=str(out_path),
+                        size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
+        _cleanup_workspace(d["id"])
+        return
+
+    # Case 4: Ebook or other file (.epub, .pdf, .mobi, .zip, etc.)
+    out_ext = ext.lstrip(".") or "bin"
+    if out_ext in ("html", "txt") and dl_path.stat().st_size < 100:
+        raise RuntimeError("Source returned too little data (%d bytes)" % dl_path.stat().st_size)
+    out_path = book_output_path(d["author"], d["title"], out_ext)
+    _place_file_atomic(dl_path, out_path)
+    lib_size = Path(out_path).stat().st_size
+    update_download(d["id"], status="done", path=str(out_path),
+                    size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
+    _cleanup_workspace(d["id"])
 
 
 # ---------------------------------------------------------------------------
@@ -2604,9 +2960,18 @@ def _fmt_size_short(size_bytes):
 
 
 def _resolve_torrent_magnet_or_file(target, tmp_dir):
-    """Return either a magnet:? URI or local .torrent file path ready for aria2c."""
+    """Return either a magnet:? URI or local .torrent file path ready for aria2c.
+
+    Reuses a previously downloaded job.torrent in tmp_dir when the target URL matches.
+    """
     if target.startswith("magnet:"):
         return target
+
+    tpath = Path(tmp_dir) / "job.torrent"
+    state = _load_dl_state(tmp_dir)
+    thash = _url_hash(target)
+    if tpath.exists() and tpath.stat().st_size > 0 and state.get("torrent_file_url_hash") == thash:
+        return str(tpath)
 
     class _NoMagnetRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -2620,8 +2985,10 @@ def _resolve_torrent_magnet_or_file(target, tmp_dir):
     try:
         with opener.open(req, timeout=30) as r:
             data = r.read()
-        tpath = tmp_dir / "job.torrent"
-        tpath.write_bytes(data)
+        tmp_t = tpath.with_name(f".job.{uuid.uuid4().hex[:8]}.torrent.tmp")
+        tmp_t.write_bytes(data)
+        os.replace(str(tmp_t), str(tpath))
+        _update_dl_state(tmp_dir, torrent_file_url_hash=thash)
         return str(tpath)
     except urllib.error.HTTPError as e:
         loc = e.headers.get("Location", "") if e.headers else ""
@@ -3289,9 +3656,20 @@ def _abb_detail_info(slug, url):
 
 
 def _download_audiobookbay(d):
-    """Download an AudioBook Bay entry via aria2c from its torrent info hash."""
+    """Download an AudioBook Bay entry via aria2c/TorBox from its torrent info hash."""
+    tmp_dir = _dl_workspace(d["id"])
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    state = _load_dl_state(tmp_dir)
+    saved_target = (state.get("resolved_target") or "").strip()
+    if saved_target.startswith("magnet:"):
+        _download_torrent({**d, "audio_url": saved_target})
+        return
     rid = d["source_id"]
     url = (d.get("audio_url") or "").strip()
+    if url.startswith("magnet:"):
+        _update_dl_state(tmp_dir, resolved_target=url)
+        _download_torrent({**d, "audio_url": url})
+        return
     if not url:
         rec = _abb_cache.get(rid) or {}
         url = (rec.get("audio_url") or "").strip()
@@ -3301,6 +3679,7 @@ def _download_audiobookbay(d):
     if not info:
         raise RuntimeError("Could not resolve torrent info hash for %s" % d["title"])
     magnet = "magnet:?xt=urn:btih:%s&dn=%s" % (info, urllib.parse.quote(d["title"]))
+    _update_dl_state(tmp_dir, resolved_target=magnet)
     _download_torrent({**d, "audio_url": magnet})
 
 
@@ -3755,10 +4134,21 @@ def _fmt_rate(bps):
     return (s + "/s") if s else ""
 
 
+def _sleep_cancellable(seconds, dl_id=None):
+    end = time.monotonic() + float(seconds)
+    while True:
+        _check_cancelled(dl_id)
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(0.5, rem))
+
+
 def _torbox_wait(d, key, torrent_id, info_hash):
     """Poll TorBox until the torrent's files are ready; returns the torrent object."""
     start = time.monotonic()
     while True:
+        _check_cancelled(d["id"])
         if time.monotonic() - start > _TORBOX_MAX_WAIT:
             raise RuntimeError("TorBox did not finish this torrent within 12 hours")
         if torrent_id is None:
@@ -3766,8 +4156,8 @@ def _torbox_wait(d, key, torrent_id, info_hash):
                 raise TorBoxError("TorBox queued the torrent but gave no hash to follow it by.")
             t = _torbox_find_by_hash(key, info_hash)
             if not t:
-                update_download(d["id"], progress_pct=0, detail="TorBox: queued behind your account's active downloads")
-                time.sleep(15)
+                update_download(d["id"], detail="TorBox: queued behind your account's active downloads")
+                _sleep_cancellable(15, d["id"])
                 continue
             torrent_id = int(t["id"])
             update_download(d["id"], torbox_id=str(torrent_id))
@@ -3778,7 +4168,7 @@ def _torbox_wait(d, key, torrent_id, info_hash):
             if e.status == 404:
                 raise TorBoxError("The torrent is no longer in your TorBox account.", "ITEM_NOT_FOUND", 404)
             if e.status in (429, 500, 502, 503) or e.code == "NETWORK":
-                time.sleep(max(_TORBOX_POLL_SECS, min(120, e.retry_after or 15)))
+                _sleep_cancellable(max(_TORBOX_POLL_SECS, min(120, e.retry_after or 15)), d["id"])
                 continue
             raise
         if isinstance(t, list):
@@ -3806,7 +4196,7 @@ def _torbox_wait(d, key, torrent_id, info_hash):
         if 0 < eta < 864000:
             parts.append("~%s left" % (("%dh%02dm" % (eta // 3600, eta % 3600 // 60)) if eta >= 3600 else ("%dm%02ds" % (eta // 60, eta % 60))))
         update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
-        time.sleep(_TORBOX_POLL_SECS)
+        _sleep_cancellable(_TORBOX_POLL_SECS, d["id"])
 
 
 def _torbox_pick_files(files):
@@ -3828,49 +4218,57 @@ def _torbox_rel_path(f):
 
 
 def _torbox_fetch_file(d, key, torrent_id, f, dest, progress):
-    """Fetch one TorBox file with resume. `progress(delta_bytes)` reports bytes written."""
+    """Fetch one TorBox file using the shared resumable HTTP helper.
+
+    `progress(file_done_bytes)` reports cumulative bytes written for this file.
+    Signed requestdl links are never logged or written to metadata.
+    """
+    dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     want = int(f.get("size") or 0)
+    res_key = f"torbox:{torrent_id}:{f.get('id')}:{want}"
+    if _http_file_is_verified_complete(dest, resource_key=res_key, expected_size=want or None):
+        progress(dest.stat().st_size)
+        return
+
+    last_err = None
     for attempt in range(4):
-        have = dest.stat().st_size if dest.exists() else 0
-        if want and have >= want:
-            return
+        _check_cancelled(d["id"])
         # requestdl takes the key as ?token= (documented); the URL is never logged.
         link = _torbox_request("GET", "/v1/api/torrents/requestdl", key, params={
             "token": key, "torrent_id": torrent_id, "file_id": f.get("id"), "zip_link": "false",
         }, timeout=60, auth_header=False)
         if not isinstance(link, str) or not link.startswith("http"):
             raise TorBoxError("TorBox gave no download link for %s" % _torbox_rel_path(f).name)
-        headers = {**HTTP_HEADERS}
-        if have:
-            headers["Range"] = "bytes=%d-" % have
         try:
-            with urllib.request.urlopen(urllib.request.Request(link, headers=headers), timeout=TIMEOUT) as r:
-                mode = "ab" if (have and r.status == 206) else "wb"
-                if mode == "wb" and have:
-                    progress(-have)
-                with open(dest, mode) as out:
-                    while True:
-                        chunk = r.read(1024 * 512)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        progress(len(chunk))
-            if not want or dest.stat().st_size >= want:
-                return
-        except urllib.error.HTTPError as e:
+            _http_download_resumable(
+                link,
+                dest,
+                dl_id=d["id"],
+                resource_key=res_key,
+                expected_size=want or None,
+                on_progress=lambda done_b, _tot: progress(done_b),
+                timeout=TIMEOUT,
+                allow_insecure=False,
+            )
+            return
+        except _DownloadCancelled:
+            raise
+        except Exception as e:
+            last_err = e
             if attempt == 3:
-                raise RuntimeError("TorBox file download failed (HTTP %s)" % e.code)
-        except (urllib.error.URLError, OSError) as e:
-            if attempt == 3:
-                raise RuntimeError("TorBox file download failed: %s" % getattr(e, "reason", e))
-        time.sleep(3 * (attempt + 1))
-    raise RuntimeError("TorBox file download was incomplete: %s" % _torbox_rel_path(f).name)
+                raise RuntimeError("TorBox file download failed: %s" % _safe_err_text(e))
+        _sleep_cancellable(3 * (attempt + 1), d["id"])
+    raise RuntimeError("TorBox file download was incomplete: %s (%s)" % (
+        _torbox_rel_path(f).name, _safe_err_text(last_err)
+    ))
 
 
 def _torbox_download(d, target, dl_dir, cfg, only_if_cached=False):
     """Get the torrent's audio into dl_dir through TorBox. Returns True when done,
     False when only_if_cached is set and TorBox does not have it cached."""
+    dl_dir = Path(dl_dir)
+    dl_dir.mkdir(parents=True, exist_ok=True)
     key = cfg["apiKey"]
     info_hash = _btih_from_magnet(target) if target.startswith("magnet:") else ""
     if not info_hash and not target.startswith("magnet:"):
@@ -3879,7 +4277,8 @@ def _torbox_download(d, target, dl_dir, cfg, only_if_cached=False):
         except OSError:
             info_hash = ""
     torrent_id = None
-    prev = str(d.get("torbox_id") or "").strip()
+    fresh_row = get_download(d["id"]) or d
+    prev = str(fresh_row.get("torbox_id") or d.get("torbox_id") or "").strip()
     if prev.isdigit():
         # A Retry (or restart) carries on with the torrent already in the account.
         try:
@@ -3891,7 +4290,7 @@ def _torbox_download(d, target, dl_dir, cfg, only_if_cached=False):
             if e.status != 404:
                 raise
     if torrent_id is None:
-        update_download(d["id"], progress_pct=0, detail="TorBox: checking cache…" if only_if_cached else "TorBox: adding torrent…")
+        update_download(d["id"], detail="TorBox: checking cache…" if only_if_cached else "TorBox: adding torrent…")
         try:
             torrent_id, h = _torbox_add(d, key, target, only_if_cached=only_if_cached)
         except TorBoxError as e:
@@ -3915,18 +4314,37 @@ def _torbox_download(d, target, dl_dir, cfg, only_if_cached=False):
     if not main:
         raise RuntimeError("The torrent on TorBox has no supported audio files")
     total = sum(int(f.get("size") or 0) for f in main) or 0
-    state = {"done": 0, "last": 0.0, "t0": time.monotonic()}
+    file_done = [0] * len(main)
+    for idx0, f in enumerate(main):
+        dest = dl_dir / _torbox_rel_path(f)
+        want = int(f.get("size") or 0)
+        res_key = f"torbox:{torrent_id}:{f.get('id')}:{want}"
+        if _http_file_is_verified_complete(dest, resource_key=res_key, expected_size=want or None):
+            file_done[idx0] = dest.stat().st_size
+        else:
+            part_p = dest.with_name(dest.name + ".part")
+            if part_p.exists():
+                try:
+                    file_done[idx0] = part_p.stat().st_size
+                except OSError:
+                    pass
+    initial_done = sum(file_done)
+    state = {"last": 0.0, "t0": time.monotonic()}
     n = len(main)
 
     def _progress_for(idx):
-        def _p(delta):
-            state["done"] += delta
+        idx0 = idx - 1
+
+        def _p(cur_file_bytes):
+            file_done[idx0] = max(0, int(cur_file_bytes))
             now = time.monotonic()
-            if now - state["last"] < 1.5:
+            done_all = sum(file_done)
+            if now - state["last"] < 1.5 and (not total or done_all < total):
                 return
             state["last"] = now
-            pct = min(99, int(state["done"] * 100 / total)) if total else None
-            rate = _fmt_rate(int(state["done"] / max(1.0, now - state["t0"])))
+            pct = min(99, int(done_all * 100 / total)) if total else None
+            transferred = max(0, done_all - initial_done)
+            rate = _fmt_rate(int(transferred / max(1.0, now - state["t0"]))) if transferred else ""
             detail = "TorBox: fetching file %d/%d" % (idx, n)
             if pct is not None:
                 detail += " · %d%%" % pct
@@ -3936,10 +4354,14 @@ def _torbox_download(d, target, dl_dir, cfg, only_if_cached=False):
         return _p
 
     for i, f in enumerate(main, 1):
+        _check_cancelled(d["id"])
         _torbox_fetch_file(d, key, torrent_id, f, dl_dir / _torbox_rel_path(f), _progress_for(i))
     for f in extras:
+        _check_cancelled(d["id"])
         try:
             _torbox_fetch_file(d, key, torrent_id, f, dl_dir / _torbox_rel_path(f), lambda _x: None)
+        except _DownloadCancelled:
+            raise
         except Exception:
             pass
     return True
@@ -4078,11 +4500,11 @@ def _torrent_book_groups(audio_files, dl_dir, fallback_title=""):
     return _flat_groups(audio_files, fallback_title)
 
 
-def _place_collection_book(d, author, group_title, files, tmp_dir, fmt):
-    """Place one book (one group of audio files) and return (path, format, size, detail).
+def _prepare_collection_book(d, author, group_title, files, conv_dir, fmt):
+    """Prepare one book (verify/convert while keeping workspace inputs intact).
 
-    One file -> single-file rules (convert to M4B when needed).
-    Multiple files -> chapters; move directly into <Author>/<group title>/.
+    Returns (placements, first_path, first_fmt, detail) where placements is a list
+    of (src_path, dest_path) pairs ready for non-destructive atomic placement.
     """
     title = sanitize_filename(group_title or "audiobook")
     files = sorted(files, key=_natural_sort_key)
@@ -4093,9 +4515,7 @@ def _place_collection_book(d, author, group_title, files, tmp_dir, fmt):
         _verify_audio(single)
         if sext in (".m4b", ".m4a"):
             out_path = book_output_path(author, title, "m4b")
-            shutil.move(str(single), str(out_path))
-            lib_size = Path(out_path).stat().st_size
-            return str(out_path), "m4b", lib_size, "Done"
+            return [(single, out_path)], str(out_path), "m4b", "Done"
 
         if sext == ".mp3":
             total = _probe_duration(single)
@@ -4103,49 +4523,64 @@ def _place_collection_book(d, author, group_title, files, tmp_dir, fmt):
             has_chapters = bool(embedded and (not total or embedded[-1] <= total * 1.15))
             if fmt == "m4b" and not has_chapters:
                 update_download(d["id"], status="converting", detail="Converting to M4B", progress_pct=0)
-                tmp_m4b = tmp_dir / ("out_" + hashlib.sha1(str(single).encode("utf-8")).hexdigest()[:12] + ".m4b")
+                tmp_m4b = Path(conv_dir) / ("out_" + hashlib.sha1(str(single).encode("utf-8")).hexdigest()[:12] + ".m4b")
                 chapters = _detect_chapters(single, total_sec=total)
                 _convert_to_m4b(single, title, author, d.get("narrator", ""),
-                                d.get("cover_url", ""), tmp_m4b, chapters=chapters)
+                                d.get("cover_url", ""), tmp_m4b, chapters=chapters, work_dir=conv_dir)
                 _verify_audio(tmp_m4b)
                 out_path = book_output_path(author, title, "m4b")
-                shutil.move(str(tmp_m4b), str(out_path))
-                lib_size = Path(out_path).stat().st_size
-                return str(out_path), "m4b", lib_size, ("Done (%d chapters)" % (len(chapters) + 1) if chapters else "Done")
+                return [(tmp_m4b, out_path)], str(out_path), "m4b", ("Done (%d chapters)" % (len(chapters) + 1) if chapters else "Done")
             out_path = book_output_path(author, title, "mp3")
-            shutil.move(str(single), str(out_path))
-            lib_size = Path(out_path).stat().st_size
-            return str(out_path), "mp3", lib_size, ("Done (%d chapters)" % (len(embedded) + 1) if has_chapters else "Done")
+            return [(single, out_path)], str(out_path), "mp3", ("Done (%d chapters)" % (len(embedded) + 1) if has_chapters else "Done")
 
         out_ext = sext.lstrip(".") or "mp3"
         out_path = book_output_path(author, title, out_ext)
-        shutil.move(str(single), str(out_path))
-        lib_size = Path(out_path).stat().st_size
-        return str(out_path), out_ext, lib_size, "Done"
+        return [(single, out_path)], str(out_path), out_ext, "Done"
 
-    # Multiple files = chapters; move directly into the book folder.
+    # Multiple files = chapters; map into the book folder without moving yet.
     _verify_audio(files[0])
     book_dir = book_output_path(author, title, "mp3").parent
-    total_bytes = 0
+    placements = []
+    used_names = set()
     first_out = None
     for idx, af in enumerate(files, 1):
         dest_name = sanitize_filename(af.name)
+        if dest_name.lower() in used_names:
+            dest_name = f"{idx:03d} - {dest_name}"
+        used_names.add(dest_name.lower())
         dest = book_dir / dest_name
-        if dest.exists():
-            dest = book_dir / f"{idx:03d} - {dest_name}"
-        shutil.move(str(af), str(dest))
-        total_bytes += dest.stat().st_size
+        placements.append((af, dest))
         if first_out is None:
             first_out = dest
     first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
-    return str(first_out), first_fmt, total_bytes, "Done (%d files)" % len(files)
+    return placements, str(first_out), first_fmt, "Done (%d files)" % len(files)
 
 
-def _aria2_download(d, aria_input, dl_dir):
-    """Fetch a torrent into dl_dir with the built-in aria2c (no seeding)."""
+def _place_collection_book(d, author, group_title, files, tmp_dir, fmt):
+    """Place one book non-destructively and return (path, format, size, detail)."""
+    conv_dir = Path(tmp_dir) / "conv"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    placements, first_path, first_fmt, detail = _prepare_collection_book(d, author, group_title, files, conv_dir, fmt)
+    total_bytes = 0
+    for src_p, dest in placements:
+        _place_file_atomic(src_p, dest)
+        total_bytes += Path(dest).stat().st_size
+    return first_path, first_fmt, total_bytes, detail
+
+
+def _aria2_build_cmd(aria_input, dl_dir, extra_args=None):
+    """Build a resumable, non-seeding aria2c command preserving control/metadata files."""
     cmd = [
         "aria2c",
         "--dir", str(dl_dir),
+        "--continue=true",
+        "--auto-file-renaming=false",
+        "--allow-overwrite=false",
+        "--check-integrity=true",
+        "--auto-save-interval=15",
+        "--bt-save-metadata=true",
+        "--bt-load-saved-metadata=true",
+        "--bt-hash-check-seed=false",
         "--seed-time=0",
         "--bt-seed-unverified=false",
         "--enable-dht=true",
@@ -4156,11 +4591,23 @@ def _aria2_download(d, aria_input, dl_dir):
         "--bt-stop-timeout=300",
         "--summary-interval=2",
         "--console-log-level=warn",
-        "--allow-overwrite=true",
         "--file-allocation=none",
         "--follow-torrent=true",
-        aria_input,
     ]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append(aria_input)
+    return cmd
+
+
+def _aria2_download(d, aria_input, dl_dir, extra_args=None):
+    """Fetch a torrent into dl_dir with the built-in aria2c (resumable, no seeding).
+
+    Preserves .aria2 control files and .torrent metadata inside dl_dir on failure/interruption
+    so retry or server restart continues from verified pieces.
+    """
+    Path(dl_dir).mkdir(parents=True, exist_ok=True)
+    cmd = _aria2_build_cmd(aria_input, dl_dir, extra_args=extra_args)
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -4168,14 +4615,20 @@ def _aria2_download(d, aria_input, dl_dir):
         text=True,
         bufsize=1,
     )
+    _register_proc(proc)
     last_lines = []
     last_emit = 0.0
     start_ts = time.monotonic()
     timeout = 7200
     try:
         for raw_line in proc.stdout:
+            _check_cancelled(d["id"])
             if time.monotonic() - start_ts > timeout:
-                proc.kill()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
                 raise RuntimeError("Torrent download timed out")
             line = raw_line.strip()
             if not line:
@@ -4209,58 +4662,66 @@ def _aria2_download(d, aria_input, dl_dir):
                 update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
         proc.wait(timeout=60)
     finally:
+        _unregister_proc(proc)
         try:
             proc.stdout.close()
         except Exception:
             pass
 
+    _check_cancelled(d["id"])
     if proc.returncode != 0:
         err_tail = next((x for x in reversed(last_lines) if "error" in x.lower() or "timeout" in x.lower()), last_lines[-1] if last_lines else "aria2c failed")
-        raise RuntimeError("Torrent download failed: %s" % err_tail[:240])
-
-    # Immediately purge any .torrent / .aria2 metadata files (zero seeding, clean exit)
-    for meta_f in dl_dir.rglob("*"):
-        if meta_f.is_file() and meta_f.suffix.lower() in (".torrent", ".aria2"):
-            try:
-                meta_f.unlink()
-            except Exception:
-                pass
+        raise RuntimeError("Torrent download failed: %s" % _safe_err_text(err_tail)[:240])
 
 
-def _torrent_fetch_stage(d, aria_input, dl_dir, ctx):
-    """Fill dl_dir with the torrent's files: TorBox and/or aria2c, per Settings."""
+def _torrent_fetch_stage(d, aria_input, aria_dir, torbox_dir, ctx):
+    """Fill aria_dir or torbox_dir with the torrent's files: TorBox and/or aria2c, per Settings.
+
+    Returns the payload directory that completed. Keeps aria2c partials intact if smart
+    TorBox fallback is attempted.
+    """
     tb = torbox_config()
     mode = (tb or {}).get("mode", "smart")
     have_aria = shutil.which("aria2c") is not None
-    if tb and (mode == "always" or not have_aria):
+    fresh_row = get_download(d["id"]) or d
+    existing_tb_id = str(fresh_row.get("torbox_id") or d.get("torbox_id") or "").strip()
+
+    if tb and (mode == "always" or not have_aria or existing_tb_id):
         ctx["torbox"] = True
-        _torbox_download(d, aria_input, dl_dir, tb)
-        return
+        _torbox_download(fresh_row, aria_input, torbox_dir, tb)
+        return torbox_dir
     if tb:
         ctx["torbox"] = True
         try:
-            if _torbox_download(d, aria_input, dl_dir, tb, only_if_cached=True):
-                return
+            if _torbox_download(fresh_row, aria_input, torbox_dir, tb, only_if_cached=True):
+                return torbox_dir
+        except _DownloadCancelled:
+            raise
         except TorBoxError as e:
             # TorBox unreachable or refusing: these modes still have aria2c, so carry on.
-            if str(d.get("torbox_id") or "") or get_download(d["id"]).get("torbox_id"):
+            cur_tb = str((get_download(d["id"]) or {}).get("torbox_id") or "")
+            if existing_tb_id or cur_tb:
                 raise
-            logging.info("TorBox cache check failed, using aria2c: %s", e)
+            logging.info("TorBox cache check failed, using aria2c: %s", _safe_err_text(e))
         ctx["torbox"] = False
     if not have_aria:
         raise RuntimeError("aria2c is not installed in this container")
     if tb:
-        update_download(d["id"], progress_pct=0, detail="Not cached on TorBox, fetching torrent metadata…")
+        update_download(d["id"], detail="Not cached on TorBox, fetching via aria2c…")
     try:
-        _aria2_download(d, aria_input, dl_dir)
+        _aria2_download(d, aria_input, aria_dir)
+        return aria_dir
+    except _DownloadCancelled:
+        raise
     except Exception as e:
         if not (tb and mode == "smart"):
             raise
-        update_download(d["id"], progress_pct=0, detail="aria2c failed (%s), trying TorBox" % str(e)[:80])
-        shutil.rmtree(dl_dir, ignore_errors=True)
-        dl_dir.mkdir(parents=True, exist_ok=True)
+        # Preserve aria2c partials/control files in aria_dir while trying TorBox in torbox_dir.
+        update_download(d["id"], detail="aria2c failed (%s), trying TorBox" % _safe_err_text(e)[:80])
+        torbox_dir.mkdir(parents=True, exist_ok=True)
         ctx["torbox"] = True
-        _torbox_download(d, aria_input, dl_dir, tb)
+        _torbox_download(get_download(d["id"]) or d, aria_input, torbox_dir, tb)
+        return torbox_dir
 
 
 def _download_torrent(d):
@@ -4279,155 +4740,208 @@ def _download_torrent(d):
         update_download(d["id"], torbox_id="")
 
 
+def _torrent_has_payload_files(payload_dir):
+    p = Path(payload_dir)
+    if not p.is_dir():
+        return False
+    return any(
+        f.is_file() and f.suffix.lower() in (_IRC_AUDIO_EXTS | _IRC_ARCHIVE_EXTS)
+        for f in p.rglob("*")
+    )
+
+
 def _download_torrent_inner(d, ctx):
-    """Fetch a torrent (see _torrent_fetch_stage), delete torrent metadata/temp
-    files, and hand off audio files to Reverb's standard placement / chaptered
-    M4B pipeline."""
-    target = (d.get("audio_url") or "").strip()
-    if not target:
-        rec = _find_any_record(d.get("source", ""), d["source_id"])
-        target = (rec.get("audio_url") or "").strip() if rec else ""
-    if not target:
-        raise RuntimeError("No magnet link or torrent URL for %s" % d["title"])
-
-    source = d.get("source", "")
-    if source in _INDEXER_DETAIL_SOURCES and not target.startswith("magnet:"):
-        target = _indexer_details_magnet(target)
-
+    """Fetch a torrent (see _torrent_fetch_stage), preserve workspace on failure,
+    and hand off audio files to Reverb's standard placement / chaptered M4B pipeline."""
     fmt = _dl_format(d)
-    tmp_dir = TEMP_DIR / id_dir(d["id"])
-    dl_dir = tmp_dir / "bt"
-    dl_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = _dl_workspace(d["id"])
+    aria_dir = tmp_dir / "bt"
+    torbox_dir = tmp_dir / "torbox"
+    aria_dir.mkdir(parents=True, exist_ok=True)
+    state = _load_dl_state(tmp_dir)
 
-    try:
-        update_download(d["id"], detail="Fetching torrent metadata…", progress_pct=0)
+    dl_dir = None
+    if state.get("transfer_complete"):
+        saved_rel = state.get("payload_dir") or "bt"
+        cand = tmp_dir / saved_rel
+        if _torrent_has_payload_files(cand):
+            dl_dir = cand
+            ctx["torbox"] = bool(state.get("used_torbox"))
+
+    if dl_dir is None:
+        target = (state.get("resolved_target") or d.get("audio_url") or "").strip()
+        if not target:
+            rec = _find_any_record(d.get("source", ""), d["source_id"])
+            target = (rec.get("audio_url") or "").strip() if rec else ""
+        if not target:
+            raise RuntimeError("No magnet link or torrent URL for %s" % d["title"])
+
+        source = d.get("source", "")
+        if source in _INDEXER_DETAIL_SOURCES and not target.startswith("magnet:"):
+            target = _indexer_details_magnet(target)
+        _update_dl_state(tmp_dir, resolved_target=target)
+
+        if d.get("progress_pct") is None:
+            update_download(d["id"], detail="Fetching torrent metadata…", progress_pct=0)
+        else:
+            update_download(d["id"], detail="Resuming torrent download…")
         aria_input = _resolve_torrent_magnet_or_file(target, tmp_dir)
 
-        _torrent_fetch_stage(d, aria_input, dl_dir, ctx)
+        dl_dir = _torrent_fetch_stage(d, aria_input, aria_dir, torbox_dir, ctx)
+        _update_dl_state(
+            tmp_dir,
+            transfer_complete=True,
+            payload_dir=dl_dir.name,
+            used_torbox=bool(ctx.get("torbox")),
+        )
 
-        # Collect downloaded audio files (or extract audio archives if torrent contained .zip/.rar/.7z)
-        audio_files = sorted(
-            [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
+    _check_cancelled(d["id"])
+
+    # Collect downloaded audio files (or extract audio archives into fresh scratch while keeping archives intact)
+    audio_files = sorted(
+        [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
+        key=_natural_sort_key,
+    )
+    if not audio_files:
+        archives = sorted(
+            [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_ARCHIVE_EXTS],
             key=_natural_sort_key,
         )
-        if not audio_files:
-            archives = sorted(
-                [p for p in dl_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_ARCHIVE_EXTS],
+        if archives:
+            extract_dir = _prepare_clean_dir(tmp_dir / "extracted")
+            for arc in archives:
+                _check_cancelled(d["id"])
+                aext = arc.suffix.lower()
+                if aext == ".zip" and zipfile.is_zipfile(arc):
+                    with zipfile.ZipFile(arc) as zf:
+                        zf.extractall(extract_dir)
+                elif shutil.which("unar"):
+                    r = subprocess.run(["unar", "-q", "-o", str(extract_dir), str(arc)], capture_output=True, text=True, timeout=600)
+                    if r.returncode != 0:
+                        raise RuntimeError("Archive extraction failed: %s" % (r.stderr.strip() or "unar error")[:200])
+            audio_files = sorted(
+                [p for p in extract_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
                 key=_natural_sort_key,
             )
-            if archives:
-                extract_dir = tmp_dir / "extracted"
-                extract_dir.mkdir(parents=True, exist_ok=True)
-                for arc in archives:
-                    aext = arc.suffix.lower()
-                    if aext == ".zip" and zipfile.is_zipfile(arc):
-                        with zipfile.ZipFile(arc) as zf:
-                            zf.extractall(extract_dir)
-                    elif shutil.which("unar"):
-                        subprocess.run(["unar", "-q", "-o", str(extract_dir), str(arc)], capture_output=True, text=True, timeout=600)
-                audio_files = sorted(
-                    [p for p in extract_dir.rglob("*") if p.is_file() and p.suffix.lower() in _IRC_AUDIO_EXTS],
-                    key=_natural_sort_key,
-                )
 
-        if not audio_files:
-            raise RuntimeError("Torrent finished but contained no supported audio files")
+    if not audio_files:
+        raise RuntimeError("Torrent finished but contained no supported audio files")
 
-        # Split collection torrents into per-book groups BEFORE placing.
-        groups = _torrent_book_groups(audio_files, dl_dir, fallback_title=d.get("title") or "")
-        if len(groups) > 1:
-            total_size = 0
-            first_path = None
-            first_fmt = "mp3"
-            for group_title, group_files in groups:
-                path, fmt_, size, detail = _place_collection_book(d, d.get("author") or "Unknown Author", group_title, group_files, tmp_dir, fmt)
-                total_size += size
-                if first_path is None:
-                    first_path = path
-                    first_fmt = fmt_
-            update_download(d["id"], status="done", path=first_path,
-                            size_bytes=total_size,
-                            detail=f"Done ({len(groups)} books · {sum(len(f) for _, f in groups)} files)",
-                            progress_pct=100, format=first_fmt)
-            return
+    conv_dir = _prepare_clean_dir(tmp_dir / "conv")
 
-        # Placement / conversion using Reverb's smart rules:
-        # 1. Multiple audio files -> already chaptered; move directly into <Author>/<Title>/
-        if len(audio_files) > 1:
-            _verify_audio(audio_files[0])
-            book_dir = book_output_path(d["author"], d["title"], "mp3").parent
-            total_bytes = 0
-            first_out = None
-            for idx, af in enumerate(audio_files, 1):
-                dest_name = sanitize_filename(af.name)
-                dest = book_dir / dest_name
-                if dest.exists():
-                    dest = book_dir / f"{idx:03d} - {dest_name}"
-                shutil.move(str(af), str(dest))
-                total_bytes += dest.stat().st_size
-                if first_out is None:
-                    first_out = dest
-            first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
-            update_download(d["id"], status="done", path=str(first_out),
-                            size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
-                            progress_pct=100, format=first_fmt)
-            return
+    # Split collection torrents into per-book groups BEFORE placing.
+    # Prepare ALL books & conversions first; only place into library once every book is ready.
+    groups = _torrent_book_groups(audio_files, dl_dir, fallback_title=d.get("title") or "")
+    if len(groups) > 1:
+        all_placements = []
+        first_path = None
+        first_fmt = "mp3"
+        for group_title, group_files in groups:
+            _check_cancelled(d["id"])
+            placements, path, fmt_, _detail = _prepare_collection_book(
+                d, d.get("author") or "Unknown Author", group_title, group_files, conv_dir, fmt
+            )
+            all_placements.extend(placements)
+            if first_path is None:
+                first_path = path
+                first_fmt = fmt_
+        total_size = 0
+        for src_p, dest in all_placements:
+            _check_cancelled(d["id"])
+            _place_file_atomic(src_p, dest)
+            total_size += Path(dest).stat().st_size
+        update_download(d["id"], status="done", path=first_path,
+                        size_bytes=total_size,
+                        detail=f"Done ({len(groups)} books · {sum(len(f) for _, f in groups)} files)",
+                        progress_pct=100, format=first_fmt)
+        _cleanup_workspace(d["id"])
+        return
 
-        # 2. Single audio file
-        single = audio_files[0]
-        sext = single.suffix.lower()
-        _verify_audio(single)
-        if sext in (".m4b", ".m4a"):
-            out_path = book_output_path(d["author"], d["title"], "m4b")
-            shutil.move(str(single), str(out_path))
-            lib_size = Path(out_path).stat().st_size
-            update_download(d["id"], status="done", path=str(out_path),
-                            size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
-            return
+    # Placement / conversion using Reverb's smart rules:
+    # 1. Multiple audio files -> already chaptered; place non-destructively into <Author>/<Title>/
+    if len(audio_files) > 1:
+        _verify_audio(audio_files[0])
+        book_dir = book_output_path(d["author"], d["title"], "mp3").parent
+        placements = []
+        used_names = set()
+        first_out = None
+        for idx, af in enumerate(audio_files, 1):
+            dest_name = sanitize_filename(af.name)
+            if dest_name.lower() in used_names:
+                dest_name = f"{idx:03d} - {dest_name}"
+            used_names.add(dest_name.lower())
+            dest = book_dir / dest_name
+            placements.append((af, dest))
+            if first_out is None:
+                first_out = dest
+        total_bytes = 0
+        for src_p, dest in placements:
+            _check_cancelled(d["id"])
+            _place_file_atomic(src_p, dest)
+            total_bytes += Path(dest).stat().st_size
+        first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
+        update_download(d["id"], status="done", path=str(first_out),
+                        size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
+                        progress_pct=100, format=first_fmt)
+        _cleanup_workspace(d["id"])
+        return
 
-        if sext == ".mp3":
-            total = _probe_duration(single)
-            embedded = _embedded_chapter_boundaries(single)
-            has_chapters = bool(embedded and (not total or embedded[-1] <= total * 1.15))
-            if fmt == "m4b" and not has_chapters:
-                tmp_m4b = tmp_dir / "out.m4b"
-                update_download(d["id"], status="converting", detail="Detecting chapters", progress_pct=0)
-                chapters = _detect_chapters(single, total_sec=total)
-                base_label = f"Converting to M4B ({len(chapters) + 1} chapters)" if chapters else "Converting to M4B"
-                def _on_tor_prog(pct, cur_sec, speed_str, eta):
-                    parts = [base_label]
-                    if pct is not None: parts.append(f"{pct}%")
-                    if speed_str: parts.append(speed_str)
-                    if eta is not None: parts.append(_fmt_eta(eta))
-                    update_download(d["id"], status="converting", detail=" · ".join(parts), progress_pct=pct)
-                _convert_to_m4b(single, d["title"], d["author"], d.get("narrator", ""),
-                                d.get("cover_url", ""), tmp_m4b, chapters=chapters, on_progress=_on_tor_prog)
-                _verify_audio(tmp_m4b)
-                out_path = book_output_path(d["author"], d["title"], "m4b")
-                shutil.move(str(tmp_m4b), str(out_path))
-                lib_size = Path(out_path).stat().st_size
-                done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
-                update_download(d["id"], status="done", path=str(out_path),
-                                size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
-                return
-            out_path = book_output_path(d["author"], d["title"], "mp3")
-            shutil.move(str(single), str(out_path))
-            lib_size = Path(out_path).stat().st_size
-            done_detail = f"Done ({len(embedded) + 1} chapters)" if has_chapters else "Done"
-            update_download(d["id"], status="done", path=str(out_path),
-                            size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
-            return
-
-        # 3. Other single audio file (.flac, .ogg, .opus, etc.)
-        out_ext = sext.lstrip(".") or "mp3"
-        out_path = book_output_path(d["author"], d["title"], out_ext)
-        shutil.move(str(single), str(out_path))
+    # 2. Single audio file
+    single = audio_files[0]
+    sext = single.suffix.lower()
+    _verify_audio(single)
+    if sext in (".m4b", ".m4a"):
+        out_path = book_output_path(d["author"], d["title"], "m4b")
+        _place_file_atomic(single, out_path)
         lib_size = Path(out_path).stat().st_size
         update_download(d["id"], status="done", path=str(out_path),
-                        size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
-    finally:
-        # Always remove entire torrent temp dir & metadata immediately after completion/failure
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
+        _cleanup_workspace(d["id"])
+        return
+
+    if sext == ".mp3":
+        total = _probe_duration(single)
+        embedded = _embedded_chapter_boundaries(single)
+        has_chapters = bool(embedded and (not total or embedded[-1] <= total * 1.15))
+        if fmt == "m4b" and not has_chapters:
+            tmp_m4b = conv_dir / "out.m4b"
+            update_download(d["id"], status="converting", detail="Detecting chapters", progress_pct=0)
+            chapters = _detect_chapters(single, total_sec=total)
+            base_label = f"Converting to M4B ({len(chapters) + 1} chapters)" if chapters else "Converting to M4B"
+            def _on_tor_prog(pct, cur_sec, speed_str, eta):
+                parts = [base_label]
+                if pct is not None: parts.append(f"{pct}%")
+                if speed_str: parts.append(speed_str)
+                if eta is not None: parts.append(_fmt_eta(eta))
+                update_download(d["id"], status="converting", detail=" · ".join(parts), progress_pct=pct)
+            _convert_to_m4b(single, d["title"], d["author"], d.get("narrator", ""),
+                            d.get("cover_url", ""), tmp_m4b, chapters=chapters, on_progress=_on_tor_prog, work_dir=conv_dir)
+            _verify_audio(tmp_m4b)
+            out_path = book_output_path(d["author"], d["title"], "m4b")
+            _place_file_atomic(tmp_m4b, out_path)
+            lib_size = Path(out_path).stat().st_size
+            done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
+            update_download(d["id"], status="done", path=str(out_path),
+                            size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
+            _cleanup_workspace(d["id"])
+            return
+        out_path = book_output_path(d["author"], d["title"], "mp3")
+        _place_file_atomic(single, out_path)
+        lib_size = Path(out_path).stat().st_size
+        done_detail = f"Done ({len(embedded) + 1} chapters)" if has_chapters else "Done"
+        update_download(d["id"], status="done", path=str(out_path),
+                        size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
+        _cleanup_workspace(d["id"])
+        return
+
+    # 3. Other single audio file (.flac, .ogg, .opus, etc.)
+    out_ext = sext.lstrip(".") or "mp3"
+    out_path = book_output_path(d["author"], d["title"], out_ext)
+    _place_file_atomic(single, out_path)
+    lib_size = Path(out_path).stat().st_size
+    update_download(d["id"], status="done", path=str(out_path),
+                    size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
+    _cleanup_workspace(d["id"])
 
 
 # ---------------------------------------------------------------------------
@@ -4438,17 +4952,57 @@ engine_state = {"busy": False, "current": None, "last_error": ""}
 engine_lock = threading.Lock()
 
 
-def enqueue_download(id):
-    update_download(id, status="queued", error="", detail="Queued")
-    threading.Thread(target=process_download, args=(id,), daemon=True).start()
+def enqueue_download(id, detail=None):
+    with _dl_lock:
+        if id in _dl_active:
+            return False
+        d = get_download(id)
+        if not d or d.get("status") == "done":
+            return False
+        ctrl = _DownloadControl(id)
+        _dl_active[id] = ctrl
+        det = detail or ("Queued (resuming)" if _has_resume_state(id) else "Queued")
+        update_download(id, status="queued", error="", detail=det)
+        t = threading.Thread(target=process_download, args=(id, ctrl), daemon=True)
+        t.start()
+        return True
 
 
-def process_download(id):
-    d = get_download(id)
-    if not d:
-        return
-    update_download(id, status="downloading", detail="Starting")
+def resume_pending_downloads():
+    """Automatically enqueue rows that were queued/downloading/converting before restart.
+
+    Historically failed rows are intentionally left failed until the user clicks Retry.
+    """
+    with db_connect() as db:
+        rows = db.execute(
+            "SELECT id, status FROM downloads WHERE status IN ('queued', 'downloading', 'converting') "
+            "ORDER BY created_at ASC"
+        ).fetchall()
+    resumed = []
+    for rid, _st in rows:
+        if enqueue_download(rid, detail="Resuming after restart"):
+            resumed.append(rid)
+    return resumed
+
+
+def process_download(id, _ctrl=None):
+    if _ctrl is None:
+        with _dl_lock:
+            if id in _dl_active:
+                return
+            d_chk = get_download(id)
+            if not d_chk or d_chk.get("status") == "done":
+                return
+            _ctrl = _DownloadControl(id)
+            _dl_active[id] = _ctrl
+    _dl_tls.ctrl = _ctrl
     try:
+        _check_cancelled(id)
+        d = get_download(id)
+        if not d:
+            return
+        start_detail = "Resuming" if _has_resume_state(id) else "Starting"
+        update_download(id, status="downloading", error="", detail=start_detail)
         if d["source"] == "fullaudiobooks":
             _download_fullaudiobooks(d)
         elif d["source"] == "audioblive":
@@ -4469,56 +5023,463 @@ def process_download(id):
             _download_indexer(d)
         else:
             raise RuntimeError("Unknown source: %s" % d["source"])
+        _check_cancelled(id)
         cur = get_download(id)
-        if not cur or cur.get("status") != "done":
+        if not cur:
+            return
+        if cur.get("status") != "done":
             update_download(id, status="done", detail="Done", progress_pct=100)
             cur = get_download(id)
+        if cur and cur.get("status") == "done":
+            _cleanup_workspace(id)
         if cur and cur.get("path") and cur.get("format") in ("m4b", "mp3", "m4a"):
             threading.Thread(
                 target=_abs_scan_and_match,
                 args=(cur["path"], cur.get("title", ""), cur.get("author", ""), id),
                 daemon=True,
             ).start()
+    except _DownloadCancelled:
+        pass
     except Exception as e:
-        update_download(id, status="failed", error=str(e)[:400], detail="Failed")
+        if not _ctrl.deleted and get_download(id) is not None:
+            update_download(id, status="failed", error=_safe_err_text(e)[:400], detail="Failed")
+    finally:
+        _ctrl.force_kill_procs()
+        _dl_tls.ctrl = None
+        if _ctrl.deleted or get_download(id) is None:
+            _cleanup_workspace(id)
+        with _dl_lock:
+            if _dl_active.get(id) is _ctrl:
+                del _dl_active[id]
+        _ctrl.done_event.set()
 
 
-def _stream_to_file(url, dest, id, label=""):
-    import ssl as _ssl
+def _http_open_request(url, headers, method="GET", timeout=TIMEOUT, allow_insecure=True):
+    req = urllib.request.Request(url, headers=headers, method=method)
     try:
-        req = urllib.request.Request(url, headers={**HTTP_HEADERS, "Range": "bytes=0-"})
-        try:
-            resp = urllib.request.urlopen(req, timeout=TIMEOUT)
-        except urllib.error.URLError as e:
-            if "certificate has expired" not in str(e) and "CERTIFICATE_VERIFY_FAILED" not in str(e):
-                raise
-            import ssl
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            resp = urllib.request.urlopen(req, timeout=TIMEOUT, context=ctx)
-        with resp as r:
-            total = int(r.headers.get("Content-Length") or 0)
-            done = 0
-            last_emit = 0.0
-            with open(dest, "wb") as f:
-                while True:
-                    chunk = r.read(1024 * 512)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    done += len(chunk)
-                    now = time.monotonic()
-                    if now - last_emit >= 1.5:
-                        last_emit = now
-                        if total:
-                            pct = min(100, int(done / total * 100))
-                            update_download(id, progress_pct=pct, detail=f"{label} {pct}%")
-                        else:
-                            update_download(id, progress_pct=None, detail=f"{label} {done // (1024*1024)} MB")
-            return dest
+        return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as e:
-        raise RuntimeError("Download failed: %s" % (e.reason if hasattr(e, "reason") else e))
+        if not allow_insecure or ("certificate has expired" not in str(e) and "CERTIFICATE_VERIFY_FAILED" not in str(e)):
+            raise
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def _parse_content_range(header):
+    """Parse HTTP Content-Range header.
+
+    Returns:
+      ('range', start, end, total_or_none) for 'bytes start-end/total'
+      ('unsatisfied', None, None, total)   for 'bytes */total'
+      (None, None, None, None)             otherwise
+    """
+    val = (header or "").strip()
+    m = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", val, re.I)
+    if m:
+        start = int(m.group(1))
+        end = int(m.group(2))
+        total = None if m.group(3) == "*" else int(m.group(3))
+        return "range", start, end, total
+    m2 = re.match(r"^bytes\s+\*/(\d+)$", val, re.I)
+    if m2:
+        return "unsatisfied", None, None, int(m2.group(1))
+    return None, None, None, None
+
+
+def _http_file_is_verified_complete(dest, resource_key=None, url=None, expected_size=None):
+    """Return True only when dest has a verified completion checkpoint matching identity and size."""
+    dest_p = Path(dest)
+    meta_path = dest_p.with_name(dest_p.name + ".meta.json")
+    meta = _read_json(meta_path)
+    if meta.get("completed") is not True:
+        return False
+    res_key = resource_key or (("url:" + _url_hash(url)) if url else None)
+    if res_key and meta.get("resource_key") != res_key:
+        return False
+    rec_size = meta.get("size")
+    if not isinstance(rec_size, int) or rec_size < 0 or not dest_p.exists():
+        return False
+    try:
+        actual = dest_p.stat().st_size
+    except OSError:
+        return False
+    if actual != rec_size:
+        return False
+    if expected_size and actual != int(expected_size):
+        return False
+    return True
+
+
+def _verify_http_416_complete(url, part_path, offset, meta, expected_size, cr_header,
+                              resp_etag, resp_lm, timeout=TIMEOUT, allow_insecure=True):
+    """Verify whether an HTTP 416 genuinely means part_path already holds the entire unchanged resource."""
+    if offset <= 0 or not part_path.exists():
+        return False
+    try:
+        if part_path.stat().st_size != offset:
+            return False
+    except OSError:
+        return False
+
+    kind, _s, _e, cr_total = _parse_content_range(cr_header)
+    if kind == "range":
+        return False
+    if kind == "unsatisfied" and cr_total != offset:
+        return False
+    if expected_size and offset != int(expected_size):
+        return False
+    saved_total = meta.get("total_size")
+    if saved_total is not None and offset != int(saved_total):
+        return False
+
+    saved_etag = (meta.get("etag") or "").strip()
+    saved_lm = (meta.get("last_modified") or "").strip()
+    if saved_etag and saved_etag.startswith("W/") and not saved_lm:
+        return False
+    if saved_etag and resp_etag and resp_etag != saved_etag:
+        return False
+    if saved_lm and resp_lm and resp_lm != saved_lm:
+        return False
+
+    # Fast path: 416 itself confirmed exact total length AND matching strong validator
+    if kind == "unsatisfied" and cr_total == offset and (saved_total == offset or (expected_size and int(expected_size) == offset)):
+        if saved_etag and not saved_etag.startswith("W/") and resp_etag == saved_etag:
+            return True
+        if not saved_etag and saved_lm and resp_lm == saved_lm:
+            return True
+
+    # Active verification via HEAD (or 1-byte Range probe if HEAD is disallowed)
+    try:
+        with _http_open_request(url, {**HTTP_HEADERS}, method="HEAD", timeout=timeout, allow_insecure=allow_insecure) as hr:
+            if getattr(hr, "status", 200) != 200:
+                return False
+            cl_raw = (hr.headers.get("Content-Length") or "").strip()
+            if not cl_raw.isdigit() or int(cl_raw) != offset:
+                return False
+            if kind == "unsatisfied" and cr_total is not None and int(cl_raw) != cr_total:
+                return False
+            h_etag = (hr.headers.get("ETag") or "").strip()
+            h_lm = (hr.headers.get("Last-Modified") or "").strip()
+            if saved_etag:
+                return (not saved_etag.startswith("W/")) and (h_etag == saved_etag)
+            if saved_lm:
+                return h_lm == saved_lm
+            return bool(saved_total == offset or (expected_size and int(expected_size) == offset))
+    except urllib.error.HTTPError as e:
+        if e.code not in (405, 501):
+            return False
+    except Exception:
+        return False
+
+    # Fallback when HEAD is not allowed: verify last byte + Content-Range + validators
+    probe_hdrs = {**HTTP_HEADERS, "Range": f"bytes={offset - 1}-{offset - 1}"}
+    if saved_etag and not saved_etag.startswith("W/"):
+        probe_hdrs["If-Range"] = saved_etag
+    elif saved_lm:
+        probe_hdrs["If-Range"] = saved_lm
+    try:
+        with _http_open_request(url, probe_hdrs, method="GET", timeout=timeout, allow_insecure=allow_insecure) as pr:
+            if getattr(pr, "status", 200) != 206:
+                return False
+            pk, ps, pe, pt = _parse_content_range(pr.headers.get("Content-Range", ""))
+            if pk != "range" or ps != offset - 1 or pe != offset - 1 or pt != offset:
+                return False
+            p_etag = (pr.headers.get("ETag") or "").strip()
+            p_lm = (pr.headers.get("Last-Modified") or "").strip()
+            if saved_etag and p_etag != saved_etag:
+                return False
+            if not saved_etag and saved_lm and p_lm != saved_lm:
+                return False
+            last_byte = pr.read(2)
+            if len(last_byte) != 1:
+                return False
+            with open(part_path, "rb") as pf:
+                pf.seek(offset - 1)
+                return pf.read(1) == last_byte
+    except Exception:
+        return False
+
+
+def _http_download_resumable(url, dest, dl_id=None, label="", resource_key=None,
+                             expected_size=None, on_progress=None, timeout=TIMEOUT,
+                             allow_insecure=True):
+    """Download an HTTP(S) resource safely with verified Range resume and checkpoints.
+
+    - Uses a sibling .part file and .meta.json sidecar; promotes to dest only when complete.
+    - Sends Range + If-Range when resuming from a validated partial.
+    - Validates 206 Content-Range offsets, lengths, Content-Length, and validators.
+    - Detects truncated bodies without committing corrupt data while retaining valid bytes.
+    - Safely replaces (never appends) when server ignores Range with 200 or validator changes.
+    - Treats 416 as complete only when genuinely verified against size and validators.
+    - Never logs raw URLs or secrets.
+    """
+    dest_p = Path(dest)
+    dest_p.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_p.with_name(dest_p.name + ".part")
+    meta_path = dest_p.with_name(dest_p.name + ".meta.json")
+    res_key = resource_key or ("url:" + _url_hash(url))
+    exp_size = int(expected_size) if expected_size else None
+
+    if _http_file_is_verified_complete(dest_p, resource_key=res_key, expected_size=exp_size):
+        done_sz = dest_p.stat().st_size
+        if on_progress:
+            on_progress(done_sz, done_sz)
+        return dest_p
+
+    meta = _read_json(meta_path)
+    offset = 0
+    if part_path.exists():
+        try:
+            psize = part_path.stat().st_size
+        except OSError:
+            psize = 0
+        saved_etag = (meta.get("etag") or "").strip()
+        saved_lm = (meta.get("last_modified") or "").strip()
+        saved_total = meta.get("total_size")
+        weak_only = bool(saved_etag.startswith("W/") and not saved_lm)
+        has_anchor = bool((saved_etag and not saved_etag.startswith("W/")) or saved_lm or (saved_total is not None) or exp_size)
+        valid_partial = (
+            psize > 0
+            and meta.get("resource_key") == res_key
+            and not meta.get("completed")
+            and not weak_only
+            and has_anchor
+            and (saved_total is None or psize <= int(saved_total))
+            and (exp_size is None or psize <= exp_size)
+            and (exp_size is None or saved_total is None or int(saved_total) == exp_size)
+        )
+        if valid_partial:
+            offset = psize
+        else:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            meta = {}
+            offset = 0
+    else:
+        meta = {}
+
+    last_emit = 0.0
+
+    def _emit_progress(done_bytes, total_bytes, force=False):
+        nonlocal last_emit
+        if on_progress:
+            on_progress(done_bytes, total_bytes)
+            return
+        if not dl_id:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit < 1.5):
+            return
+        last_emit = now
+        if total_bytes:
+            pct = min(100, max(0, int(done_bytes / total_bytes * 100)))
+            update_download(dl_id, progress_pct=pct, detail=f"{label} {pct}%".strip())
+        else:
+            update_download(dl_id, progress_pct=None, detail=f"{label} {done_bytes // (1024 * 1024)} MB".strip())
+
+    restarts = 0
+    max_restarts = 1
+    windows = 0
+    max_windows = 10000
+
+    while True:
+        _check_cancelled(dl_id)
+        headers = {**HTTP_HEADERS}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+            saved_etag = (meta.get("etag") or "").strip()
+            saved_lm = (meta.get("last_modified") or "").strip()
+            if saved_etag and not saved_etag.startswith("W/"):
+                headers["If-Range"] = saved_etag
+            elif saved_lm:
+                headers["If-Range"] = saved_lm
+
+        try:
+            resp = _http_open_request(url, headers, method="GET", timeout=timeout, allow_insecure=allow_insecure)
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and offset > 0:
+                cr_hdr = e.headers.get("Content-Range", "") if e.headers else ""
+                r_etag = (e.headers.get("ETag") or "").strip() if e.headers else ""
+                r_lm = (e.headers.get("Last-Modified") or "").strip() if e.headers else ""
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                if _verify_http_416_complete(
+                    url, part_path, offset, meta, exp_size, cr_hdr, r_etag, r_lm,
+                    timeout=timeout, allow_insecure=allow_insecure,
+                ):
+                    break
+                if restarts < max_restarts:
+                    part_path.unlink(missing_ok=True)
+                    meta = {}
+                    _write_json_atomic(meta_path, meta)
+                    offset = 0
+                    restarts += 1
+                    continue
+                raise RuntimeError("Download failed (HTTP 416 Range Not Satisfiable)")
+            code = e.code
+            try:
+                e.close()
+            except Exception:
+                pass
+            raise RuntimeError("Download failed (HTTP %s)" % code)
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            raise RuntimeError("Download failed: %s" % _safe_err_text(getattr(e, "reason", e)))
+
+        with resp as r:
+            status = getattr(r, "status", 200)
+            resp_etag = (r.headers.get("ETag") or "").strip()
+            resp_lm = (r.headers.get("Last-Modified") or "").strip()
+            cl_raw = (r.headers.get("Content-Length") or "").strip()
+            content_length = int(cl_raw) if cl_raw.isdigit() else None
+
+            if status == 206:
+                kind, cr_start, cr_end, cr_total = _parse_content_range(r.headers.get("Content-Range", ""))
+                if kind != "range" or cr_end < cr_start or (cr_total is not None and cr_end >= cr_total):
+                    raise RuntimeError("Invalid HTTP 206 Content-Range header")
+                expected_body = cr_end - cr_start + 1
+                if content_length is not None and content_length != expected_body:
+                    raise RuntimeError(
+                        "Invalid HTTP 206 Content-Length (%d != %d)" % (content_length, expected_body)
+                    )
+                if cr_start != offset:
+                    raise RuntimeError(
+                        "Invalid HTTP 206 Content-Range offset (expected %d, got %d)" % (offset, cr_start)
+                    )
+                if offset > 0:
+                    saved_etag = (meta.get("etag") or "").strip()
+                    saved_lm = (meta.get("last_modified") or "").strip()
+                    saved_total = meta.get("total_size")
+                    changed = False
+                    if saved_etag and resp_etag and resp_etag != saved_etag:
+                        changed = True
+                    if saved_lm and resp_lm and resp_lm != saved_lm:
+                        changed = True
+                    if saved_total is not None and cr_total is not None and cr_total != int(saved_total):
+                        changed = True
+                    if exp_size is not None and cr_total is not None and cr_total != exp_size:
+                        changed = True
+                    if changed:
+                        if restarts < max_restarts:
+                            part_path.unlink(missing_ok=True)
+                            meta = {}
+                            _write_json_atomic(meta_path, meta)
+                            offset = 0
+                            restarts += 1
+                            continue
+                        raise RuntimeError("Remote resource changed during resume")
+                elif exp_size is not None and cr_total is not None and cr_total != exp_size:
+                    raise RuntimeError("Unexpected file size (expected %d, got %d)" % (exp_size, cr_total))
+
+                total_known = cr_total if cr_total is not None else (meta.get("total_size") or exp_size)
+                meta = {
+                    "resource_key": res_key,
+                    "etag": resp_etag or meta.get("etag", ""),
+                    "last_modified": resp_lm or meta.get("last_modified", ""),
+                    "total_size": total_known,
+                    "completed": False,
+                    "size": offset,
+                }
+                _write_json_atomic(meta_path, meta)
+
+                mode = "ab" if offset > 0 else "wb"
+                bytes_read = 0
+                try:
+                    with open(part_path, mode) as f:
+                        while True:
+                            _check_cancelled(dl_id)
+                            chunk = r.read(1024 * 512)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            bytes_read += len(chunk)
+                            _emit_progress(offset + bytes_read, total_known)
+                except _DownloadCancelled:
+                    raise
+                except (http.client.HTTPException, OSError) as e:
+                    raise RuntimeError("Download interrupted: %s" % _safe_err_text(e))
+
+                if bytes_read != expected_body:
+                    raise RuntimeError("Truncated HTTP 206 response (%d/%d bytes)" % (bytes_read, expected_body))
+                offset += bytes_read
+                final_total = cr_total if cr_total is not None else exp_size
+                if final_total is not None:
+                    if offset < final_total:
+                        windows += 1
+                        if windows > max_windows or bytes_read == 0:
+                            raise RuntimeError("HTTP 206 transfer stalled")
+                        continue
+                    if offset > final_total:
+                        raise RuntimeError("HTTP transfer exceeded expected size (%d/%d)" % (offset, final_total))
+                break
+
+            elif status == 200:
+                if exp_size is not None and content_length is not None and content_length != exp_size:
+                    raise RuntimeError("Unexpected file size (expected %d, got %d)" % (exp_size, content_length))
+                # Safe replace: never append to stale partial bytes on a 200 response.
+                offset = 0
+                total_known = content_length if content_length is not None else exp_size
+                meta = {
+                    "resource_key": res_key,
+                    "etag": resp_etag,
+                    "last_modified": resp_lm,
+                    "total_size": total_known,
+                    "completed": False,
+                    "size": 0,
+                }
+                _write_json_atomic(meta_path, meta)
+
+                bytes_read = 0
+                try:
+                    with open(part_path, "wb") as f:
+                        while True:
+                            _check_cancelled(dl_id)
+                            chunk = r.read(1024 * 512)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            bytes_read += len(chunk)
+                            _emit_progress(bytes_read, total_known)
+                except _DownloadCancelled:
+                    raise
+                except (http.client.HTTPException, OSError) as e:
+                    raise RuntimeError("Download interrupted: %s" % _safe_err_text(e))
+
+                if content_length is not None and bytes_read != content_length:
+                    raise RuntimeError("Truncated HTTP response (%d/%d bytes)" % (bytes_read, content_length))
+                if exp_size is not None and bytes_read != exp_size:
+                    raise RuntimeError("Incomplete HTTP response (%d/%d bytes)" % (bytes_read, exp_size))
+                offset = bytes_read
+                break
+
+            else:
+                raise RuntimeError("Download failed (HTTP %s)" % status)
+
+    _check_cancelled(dl_id)
+    os.replace(str(part_path), str(dest_p))
+    meta["completed"] = True
+    meta["size"] = offset
+    meta["total_size"] = offset
+    _write_json_atomic(meta_path, meta)
+    _emit_progress(offset, offset, force=True)
+    return dest_p
+
+
+def _stream_to_file(url, dest, id, label="", resource_key=None, expected_size=None, on_progress=None):
+    return _http_download_resumable(
+        url,
+        dest,
+        dl_id=id,
+        label=label,
+        resource_key=resource_key,
+        expected_size=expected_size,
+        on_progress=on_progress,
+    )
 
 
 def _verify_audio(path):
@@ -4597,6 +5558,7 @@ def _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=None, timeout=180
         text=True,
         bufsize=1,
     )
+    _register_proc(proc)
     stderr_chunks = []
 
     def _drain_stderr():
@@ -4617,6 +5579,7 @@ def _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=None, timeout=180
 
     try:
         for raw in proc.stdout:
+            _check_cancelled()
             if time.monotonic() - start_ts > timeout:
                 proc.kill()
                 raise subprocess.TimeoutExpired(full_cmd, timeout)
@@ -4657,6 +5620,7 @@ def _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=None, timeout=180
                         pass
         proc.wait(timeout=max(1, int(timeout - (time.monotonic() - start_ts))))
     finally:
+        _unregister_proc(proc)
         try:
             proc.stdout.close()
         except Exception:
@@ -4667,6 +5631,7 @@ def _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=None, timeout=180
         except Exception:
             pass
 
+    _check_cancelled()
     return proc.returncode, "".join(stderr_chunks)
 
 
@@ -4878,17 +5843,19 @@ def _encode_chunks_parallel(src_audio, total_sec, target_kbps, chunk_dir, on_pro
     return m4a_files
 
 
-def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapters=None, on_progress=None):
+def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapters=None, on_progress=None, work_dir=None):
     """Convert audio -> m4b using ffmpeg with metadata, cover art and optional chapters.
 
     Uses stream copy if already AAC, or parallel multi-core AAC encoding (-aac_coder fast)
     for long MP3 inputs so conversions saturate available CPU cores cleanly.
     chapters: list of boundary timestamps (seconds); chapter 1 starts at 0.
     """
+    scratch_root = Path(work_dir) if work_dir is not None else TEMP_DIR
+    scratch_root.mkdir(parents=True, exist_ok=True)
     cover_tmp = None
     if cover_url:
         try:
-            cover_tmp = TEMP_DIR / f"{uuid.uuid4().hex}.jpg"
+            cover_tmp = scratch_root / f"{uuid.uuid4().hex}.jpg"
             _stream_to_tmp(cover_url, cover_tmp)
         except Exception:
             cover_tmp = None
@@ -4902,19 +5869,19 @@ def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapt
     chapters_tmp = None
     if chapters is not None:
         if chapters and total_sec and len(chapters) < 5000:
-            chapters_tmp = TEMP_DIR / f"{uuid.uuid4().hex}.ffmetadata"
+            chapters_tmp = scratch_root / f"{uuid.uuid4().hex}.ffmetadata"
             _write_chapters_ffmetadata(chapters, total_sec, chapters_tmp)
         else:
             # inner fall-through: force zero chapters (empty ffmetadata) so any
             # source-embedded chapters are replaced
-            chapters_tmp = TEMP_DIR / f"{uuid.uuid4().hex}.ffmetadata"
+            chapters_tmp = scratch_root / f"{uuid.uuid4().hex}.ffmetadata"
             Path(chapters_tmp).write_text(";FFMETADATA1\n")
 
     chunk_dir = None
     try:
         m4a_chunks = None
         if not already_aac and total_sec and total_sec >= 600 and _ENCODE_WORKERS >= 2:
-            chunk_dir = TEMP_DIR / f"chunks-{uuid.uuid4().hex}"
+            chunk_dir = scratch_root / f"chunks-{uuid.uuid4().hex}"
             chunk_dir.mkdir(parents=True, exist_ok=True)
             try:
                 m4a_chunks = _encode_chunks_parallel(
@@ -5148,24 +6115,47 @@ def _abs_match_all_unmatched():
 
 def _download_fullaudiobooks(d):
     fmt = _dl_format(d)
-    tmp_dir = TEMP_DIR / id_dir(d["id"])
+    tmp_dir = _dl_workspace(d["id"])
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_mp3 = tmp_dir / "tmp.mp3"
-    src = stream_url_for(d["source_id"])
-    update_download(d["id"], detail="Downloading")
-    try:
-        _stream_to_file(src, tmp_mp3, d["id"], "Downloading")
-    except Exception as e:
-        # fall back to the book's direct audioUrl (for the one host whose
-        # certificate chain is expired, try an unverified fetch)
-        audio_url = d.get("audio_url") or ""
-        if not audio_url:
-            fresh = get_fullaudiobooks_book(d["source_id"])
-            if fresh:
-                audio_url = fresh.get("audio_url", "")
-        if not audio_url:
-            raise RuntimeError("No audio URL for %s (%s)" % (d["title"], e))
-        _stream_to_file(audio_url, tmp_mp3, d["id"], "Downloading")
+    state = _load_dl_state(tmp_dir)
+
+    transfer_ready = bool(
+        state.get("transfer_complete")
+        and _http_file_is_verified_complete(tmp_mp3)
+    )
+    if not transfer_ready:
+        src = stream_url_for(d["source_id"])
+        update_download(d["id"], detail="Downloading")
+        try:
+            _stream_to_file(src, tmp_mp3, d["id"], "Downloading")
+        except _DownloadCancelled:
+            raise
+        except Exception as e:
+            # If the primary stream already wrote partial bytes, try one Range resume
+            # against it before falling back to the alternate audio_url.
+            part_p = tmp_mp3.with_name(tmp_mp3.name + ".part")
+            resumed_ok = False
+            if part_p.exists() and part_p.stat().st_size > 0:
+                try:
+                    _stream_to_file(src, tmp_mp3, d["id"], "Downloading")
+                    resumed_ok = True
+                except _DownloadCancelled:
+                    raise
+                except Exception as e2:
+                    e = e2
+            if not resumed_ok:
+                audio_url = d.get("audio_url") or ""
+                if not audio_url:
+                    fresh = get_fullaudiobooks_book(d["source_id"])
+                    if fresh:
+                        audio_url = fresh.get("audio_url", "")
+                if not audio_url:
+                    raise RuntimeError("No audio URL for %s (%s)" % (d["title"], _safe_err_text(e)))
+                _stream_to_file(audio_url, tmp_mp3, d["id"], "Downloading")
+        _update_dl_state(tmp_dir, transfer_complete=True, input_file=tmp_mp3.name)
+
+    _check_cancelled(d["id"])
     _verify_audio(tmp_mp3)
     audio_info = _probe_audio_info(tmp_mp3)
     total = _probe_duration(tmp_mp3)
@@ -5175,14 +6165,15 @@ def _download_fullaudiobooks(d):
 
     chapters = []
     if already_aac:
-        # Already AAC/M4B — move directly without re-encoding
+        # Already AAC/M4B — place directly without re-encoding
         out_path = book_output_path(d["author"], d["title"], "m4b")
-        shutil.move(str(tmp_mp3), str(out_path))
+        _place_file_atomic(tmp_mp3, out_path)
         out_fmt = "m4b"
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_embedded_chapters else "Done"
     elif fmt == "m4b" and not has_embedded_chapters:
         # Single MP3 without chapters — detect chapter breaks and convert to chaptered M4B
-        tmp_m4b = tmp_dir / "out.m4b"
+        conv_dir = _prepare_clean_dir(tmp_dir / "conv")
+        tmp_m4b = conv_dir / "out.m4b"
         update_download(d["id"], status="converting", detail="Detecting chapters", progress_pct=0)
 
         def _on_detect_progress(pct, cur_sec, speed_str, eta):
@@ -5195,6 +6186,8 @@ def _download_fullaudiobooks(d):
 
         try:
             chapters = _detect_chapters(tmp_mp3, total_sec=total, on_progress=_on_detect_progress)
+        except _DownloadCancelled:
+            raise
         except Exception:
             chapters = []
         base_label = f"Converting to M4B ({len(chapters) + 1} chapters)" if chapters else "Converting to M4B"
@@ -5211,61 +6204,173 @@ def _download_fullaudiobooks(d):
             update_download(d["id"], status="converting", detail=" · ".join(parts), progress_pct=pct)
 
         _convert_to_m4b(tmp_mp3, d["title"], d["author"], d["narrator"], d["cover_url"], tmp_m4b,
-                        chapters=chapters, on_progress=_on_conv_progress)
+                        chapters=chapters, on_progress=_on_conv_progress, work_dir=conv_dir)
         _verify_audio(tmp_m4b)
         out_path = book_output_path(d["author"], d["title"], "m4b")
-        shutil.move(str(tmp_m4b), str(out_path))
+        _place_file_atomic(tmp_m4b, out_path)
         out_fmt = "m4b"
         done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
     else:
         # Either user chose MP3, or the MP3 already has embedded chapters — skip conversion
         out_path = book_output_path(d["author"], d["title"], "mp3")
-        shutil.move(str(tmp_mp3), str(out_path))
+        _place_file_atomic(tmp_mp3, out_path)
         out_fmt = "mp3"
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_embedded_chapters else "Done"
-    shutil.rmtree(tmp_dir, ignore_errors=True)
     lib_size = Path(out_path).stat().st_size
     update_download(d["id"], status="done", path=str(out_path),
                     size_bytes=lib_size, detail=done_detail, progress_pct=100, format=out_fmt)
+    _cleanup_workspace(d["id"])
+
+
+def _chapters_verified_from_state(tmp_dir, state):
+    """Return list of verified chapter Paths if all chapters already completed, else None."""
+    if not state.get("transfer_complete"):
+        return None
+    ch_state = state.get("chapters") or {}
+    count = int(ch_state.get("count") or 0)
+    completed = ch_state.get("completed") or {}
+    if count <= 0:
+        return None
+    paths = []
+    for i in range(count):
+        rec = completed.get(str(i))
+        if not isinstance(rec, dict) or not rec.get("completed"):
+            return None
+        dest = Path(tmp_dir) / (rec.get("file") or f"{i:03d}.mp3")
+        url_h = rec.get("url_hash") or ""
+        rec_sz = rec.get("size")
+        if not url_h or not isinstance(rec_sz, int):
+            return None
+        if not _http_file_is_verified_complete(dest, resource_key="url:" + url_h, expected_size=rec_sz):
+            return None
+        paths.append(dest)
+    return paths
 
 
 def _download_chapters(d, src, transform=None):
-    chapters = list(src.get("chapter_urls") or [])
-    if transform:
-        chapters = [transform(u) for u in chapters if u]
-    chapters = [u for u in chapters if u]
-    if not chapters:
-        raise RuntimeError("No audio chapters found for %s" % d["title"])
     fmt = _dl_format(d)
-    tmp_dir = TEMP_DIR / id_dir(d["id"])
+    tmp_dir = _dl_workspace(d["id"])
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    state = _load_dl_state(tmp_dir)
+    book_title = (src or {}).get("title") or d.get("title") or "audiobook"
+    book_author = (src or {}).get("author") or d.get("author") or "Unknown Author"
+    book_cover = (src or {}).get("cover_url") or d.get("cover_url") or ""
 
-    update_download(d["id"], detail="Downloading chapters (0/%d)" % len(chapters))
-    chapter_paths = []
-    for i, url in enumerate(chapters):
-        dest = tmp_dir / f"{i:03d}.mp3"
-        _stream_to_file(url, dest, d["id"], "Chapter %d/%d" % (i + 1, len(chapters)))
-        chapter_paths.append(dest)
-        update_download(d["id"], detail="Chapter %d/%d" % (i + 1, len(chapters)),
-                        progress_pct=int((i + 1) / len(chapters) * 95))
+    chapter_paths = _chapters_verified_from_state(tmp_dir, state)
+    if chapter_paths is None:
+        chapters = list((src or {}).get("chapter_urls") or [])
+        if transform:
+            chapters = [transform(u) for u in chapters if u]
+        chapters = [u for u in chapters if u]
+        if not chapters:
+            raise RuntimeError("No audio chapters found for %s" % d["title"])
 
-    # Multi-chapter MP3 downloads already have separate chapter files — move them directly
+        ch_state = state.get("chapters") if isinstance(state.get("chapters"), dict) else {}
+        completed = ch_state.get("completed") if isinstance(ch_state.get("completed"), dict) else {}
+        ch_state = {"count": len(chapters), "completed": dict(completed)}
+        state["chapters"] = ch_state
+        state["transfer_complete"] = False
+        _save_dl_state(tmp_dir, state)
+
+        total_ch = len(chapters)
+        already_done = sum(
+            1 for idx, url in enumerate(chapters)
+            if isinstance(ch_state["completed"].get(str(idx)), dict)
+            and ch_state["completed"][str(idx)].get("completed")
+            and ch_state["completed"][str(idx)].get("url_hash") == _url_hash(url)
+            and _http_file_is_verified_complete(
+                tmp_dir / f"{idx:03d}.mp3",
+                resource_key="url:" + _url_hash(url),
+                expected_size=ch_state["completed"][str(idx)].get("size"),
+            )
+        )
+        if already_done:
+            update_download(
+                d["id"],
+                detail="Resuming chapters (%d/%d complete)" % (already_done, total_ch),
+                progress_pct=int(already_done / total_ch * 95),
+            )
+        else:
+            update_download(d["id"], detail="Downloading chapters (0/%d)" % total_ch)
+
+        chapter_paths = []
+        for i, url in enumerate(chapters):
+            _check_cancelled(d["id"])
+            dest = tmp_dir / f"{i:03d}.mp3"
+            uh = _url_hash(url)
+            rec = ch_state["completed"].get(str(i))
+            is_done = (
+                isinstance(rec, dict)
+                and rec.get("completed") is True
+                and rec.get("url_hash") == uh
+                and isinstance(rec.get("size"), int)
+                and _http_file_is_verified_complete(dest, resource_key="url:" + uh, expected_size=rec["size"])
+            )
+            if not is_done:
+                last_emit = [0.0]
+
+                def _on_ch_prog(done_b, total_b, idx=i):
+                    now = time.monotonic()
+                    if now - last_emit[0] < 1.5 and (not total_b or done_b < total_b):
+                        return
+                    last_emit[0] = now
+                    ch_frac = (done_b / total_b) if (total_b and total_b > 0) else 0.0
+                    pct = min(95, max(0, int(((idx + ch_frac) / total_ch) * 95)))
+                    if total_b:
+                        ch_pct = min(100, int(done_b / total_b * 100))
+                        det = "Chapter %d/%d (%d%%)" % (idx + 1, total_ch, ch_pct)
+                    else:
+                        det = "Chapter %d/%d (%d MB)" % (idx + 1, total_ch, done_b // (1024 * 1024))
+                    update_download(d["id"], detail=det, progress_pct=pct)
+
+                _stream_to_file(
+                    url,
+                    dest,
+                    d["id"],
+                    "Chapter %d/%d" % (i + 1, total_ch),
+                    resource_key="url:" + uh,
+                    on_progress=_on_ch_prog,
+                )
+                ch_state["completed"][str(i)] = {
+                    "completed": True,
+                    "file": dest.name,
+                    "url_hash": uh,
+                    "size": dest.stat().st_size,
+                }
+                _save_dl_state(tmp_dir, state)
+            chapter_paths.append(dest)
+            update_download(
+                d["id"],
+                detail="Chapter %d/%d" % (i + 1, total_ch),
+                progress_pct=int((i + 1) / total_ch * 95),
+            )
+
+        state["transfer_complete"] = True
+        _save_dl_state(tmp_dir, state)
+
+    _check_cancelled(d["id"])
+
+    # Multi-chapter MP3 downloads already have separate chapter files — place them non-destructively
     # into <Author>/<Title>/ without re-encoding (Audiobookshelf handles multi-MP3 folders natively).
     if len(chapter_paths) > 1:
         _verify_audio(chapter_paths[0])
-        book_dir = book_output_path(src["author"], src["title"], "mp3").parent
+        book_dir = book_output_path(book_author, book_title, "mp3").parent
+        placements = [
+            (cp, book_dir / f"Chapter {idx:03d}.mp3")
+            for idx, cp in enumerate(chapter_paths, 1)
+        ]
         total_bytes = 0
         first_out = None
-        for idx, cp in enumerate(chapter_paths, 1):
-            dest = book_dir / f"Chapter {idx:03d}.mp3"
-            shutil.move(str(cp), str(dest))
+        for src_p, dest in placements:
+            _check_cancelled(d["id"])
+            _place_file_atomic(src_p, dest)
             total_bytes += dest.stat().st_size
             if first_out is None:
                 first_out = dest
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         update_download(d["id"], status="done", path=str(first_out),
                         size_bytes=total_bytes, detail=f"Done ({len(chapter_paths)} chapters)",
                         progress_pct=100, format="mp3")
+        _cleanup_workspace(d["id"])
         return
 
     # Single-file fallback: only chapter & convert if it's an MP3 without embedded chapters
@@ -5275,7 +6380,8 @@ def _download_chapters(d, src, transform=None):
     embedded = _embedded_chapter_boundaries(single_mp3)
     has_embedded = bool(embedded and (not total or embedded[-1] <= total * 1.15))
     if fmt == "m4b" and not has_embedded:
-        tmp_m4b = tmp_dir / "out.m4b"
+        conv_dir = _prepare_clean_dir(tmp_dir / "conv")
+        tmp_m4b = conv_dir / "out.m4b"
         update_download(d["id"], status="converting", detail="Detecting chapters", progress_pct=0)
         det_chapters = _detect_chapters(single_mp3, total_sec=total)
         base_label = f"Converting to M4B ({len(det_chapters) + 1} chapters)" if det_chapters else "Converting to M4B"
@@ -5291,37 +6397,43 @@ def _download_chapters(d, src, transform=None):
                 parts.append(_fmt_eta(eta))
             update_download(d["id"], status="converting", detail=" · ".join(parts), progress_pct=pct)
 
-        _convert_to_m4b(single_mp3, src["title"], src["author"], "", src["cover_url"], tmp_m4b,
-                        chapters=det_chapters, on_progress=_on_conv_progress)
+        _convert_to_m4b(single_mp3, book_title, book_author, "", book_cover, tmp_m4b,
+                        chapters=det_chapters, on_progress=_on_conv_progress, work_dir=conv_dir)
         _verify_audio(tmp_m4b)
-        out_path = book_output_path(src["author"], src["title"], "m4b")
-        shutil.move(str(tmp_m4b), str(out_path))
+        out_path = book_output_path(book_author, book_title, "m4b")
+        _place_file_atomic(tmp_m4b, out_path)
         out_fmt = "m4b"
         done_detail = f"Done ({len(det_chapters) + 1} chapters)" if det_chapters else "Done"
     else:
-        out_path = book_output_path(src["author"], src["title"], "mp3")
-        shutil.move(str(single_mp3), str(out_path))
+        out_path = book_output_path(book_author, book_title, "mp3")
+        _place_file_atomic(single_mp3, out_path)
         out_fmt = "mp3"
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_embedded else "Done"
 
-    shutil.rmtree(tmp_dir, ignore_errors=True)
     lib_size = Path(out_path).stat().st_size
     update_download(d["id"], status="done", path=str(out_path),
                     size_bytes=lib_size, detail=done_detail, progress_pct=100, format=out_fmt)
+    _cleanup_workspace(d["id"])
 
 
 def _download_audioblive(d):
-    src = get_audioblive_book(d["source_id"])
+    tmp_dir = _dl_workspace(d["id"])
+    state = _load_dl_state(tmp_dir)
+    src = None if _chapters_verified_from_state(tmp_dir, state) is not None else get_audioblive_book(d["source_id"])
     _download_chapters(d, src, audioblive_proxy_url)
 
 
 def _download_goldenaudiobooks(d):
-    src = get_goldenaudiobooks_book(d["source_id"])
+    tmp_dir = _dl_workspace(d["id"])
+    state = _load_dl_state(tmp_dir)
+    src = None if _chapters_verified_from_state(tmp_dir, state) is not None else get_goldenaudiobooks_book(d["source_id"])
     _download_chapters(d, src, _golden_audio_url)
 
 
 def _download_librivox(d):
-    src = get_librivox_book(d["source_id"])
+    tmp_dir = _dl_workspace(d["id"])
+    state = _load_dl_state(tmp_dir)
+    src = None if _chapters_verified_from_state(tmp_dir, state) is not None else get_librivox_book(d["source_id"])
     _download_chapters(d, src)
 
 
@@ -6447,7 +7559,7 @@ function renderDownloadsList() {
       </div>
       <div class="right">
         <span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span>
-        ${d.status !== 'done' && d.status !== 'downloading' && d.status !== 'converting' ? `<div style="margin-top:6px"><button class="btn secondary" data-retry="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Retry</button></div>` : ''}
+        ${!['done', 'queued', 'downloading', 'converting'].includes(d.status) ? `<div style="margin-top:6px"><button class="btn secondary" data-retry="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Retry</button></div>` : ''}
         <div style="margin-top:6px"><button class="btn ghost" data-del="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Delete</button></div>
       </div>
     </div>`;
@@ -7318,8 +8430,11 @@ class Handler(BaseHTTPRequestHandler):
             d = get_download(m.group(1))
             if not d:
                 return self._send_json({"error": "Not found"}, 404)
-            enqueue_download(d["id"])
-            return self._send_json({"id": d["id"], "status": "queued"})
+            if d.get("status") == "done":
+                return self._send_json({"error": "Download is already complete"}, 409)
+            started = enqueue_download(d["id"])
+            cur = get_download(d["id"]) or d
+            return self._send_json({"id": d["id"], "status": cur.get("status", "queued"), "already_active": not started})
         if route == "/api/settings":
             body = self._read_body()
             set_settings(body)
@@ -7459,6 +8574,9 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     maybe_hand_over_to_update()
     init_db()
+    resumed = resume_pending_downloads()
+    if resumed:
+        logging.info("Resuming %d interrupted/queued download(s) from previous run", len(resumed))
     lib = library_dir()
     print(f"Reverb v{APP_VERSION} serving on port {DEFAULT_PORT}")
     print(f"  Library:  {lib}")

@@ -19,7 +19,7 @@ converts it to a chaptered M4B and files it as `Author/Title/` in the folder you
 
 - **Discover.** Popular, trending and new books and genre shelves from the catalogues you have switched on.
 - **Search** across every enabled catalogue at once, with size, running time and (for torrents) seeders and leechers.
-- **Download queue** with live progress, retry, and a built-in torrent client (aria2) that never seeds.
+- **Download queue** with live progress, resumable transfers, automatic restart recovery, manual Retry, and a built-in torrent client (aria2) that never seeds.
 - **TorBox** (optional). Send torrents through your [TorBox](https://torbox.app/) account instead of the built-in client, and see which search results TorBox already has cached.
 - **Converts to M4B** with chapters, cover art and title/author tags, or keeps MP3 if you prefer.
 - **Tidy library.** Books are saved as `Author/Title/`. A download that turns out to hold several books is split into one folder per book.
@@ -218,6 +218,37 @@ until you replace it.
 - **Downloads still use aria2 with TorBox on.** That is expected in the first two modes for torrents TorBox has not
   cached. Choose **Every torrent** to send everything to TorBox.
 
+### Resumable downloads, Retry and restarts
+
+Each active or failed download keeps its working files and checkpoints in a per-download folder inside your config directory
+(`REVERB_CONFIG_DIR/temp/dl-<id>`, which is inside `/data/config` in Docker) rather than `/tmp`.
+
+- **Automatic recovery on restart.** Downloads that were `queued`, `downloading` or `converting` when Reverb stopped or
+  restarted are automatically re-queued on startup and continue from preserved progress. Historically `failed` rows are
+  not restarted automatically; click **Retry** when you want to try them again.
+- **Manual Retry.** Clicking **Retry** keeps the same download ID and workspace state and prevents the same job from
+  running twice concurrently.
+- **Cleanup.** Working files and checkpoints are preserved across failures and restarts, and are deleted automatically
+  when a download finishes cleanly or when you delete the download.
+- **HTTP and chapter downloads.** Transfers resume with HTTP `Range` requests and `If-Range` / `ETag` / `Last-Modified`
+  and length validation. If a server does not support `Range`, ignores it with `200 OK`, or the remote file/URL changes,
+  Reverb safely restarts that file from byte 0 instead of splicing mismatched bytes. Multi-chapter books checkpoint each
+  completed chapter so earlier chapters are not re-downloaded while an interrupted chapter resumes.
+- **Torrents (aria2c and TorBox).** Built-in `aria2c` keeps its payload files, `.aria2` control files and saved `.torrent`
+  metadata in the download workspace and verifies piece integrity on resume (`--continue`, `--check-integrity`,
+  `--auto-save-interval=15`). TorBox reuses the existing `torbox_id` and downloads delivery files through the same
+  resumable HTTP helper. If smart TorBox fallback is tried after an `aria2c` failure, existing `aria2c` partials are kept
+  in a separate folder rather than wiped.
+- **Post-processing and conversions.** Once a transfer finishes, its input files are kept in the workspace until the entire
+  job (including multi-book collections) is placed in your library. If extraction, ffmpeg M4B conversion or library
+  placement fails or is interrupted, Retry or restart skips re-downloading and restarts conversion/placement from the
+  retained inputs. **Limitation:** ffmpeg M4B encoding itself restarts from the beginning of the conversion step rather
+  than resuming mid-output bytes.
+- **IRC DCC.** If a DCC transfer is interrupted mid-file, Reverb attempts standard CTCP `DCC RESUME`/`DCC ACCEPT` on
+  retry. **Limitation:** many IRC bots do not support offset resume; when a bot does not accept resume, Reverb honestly
+  restarts the transfer from byte 0. Once a DCC file finishes downloading, it is retained across extraction, conversion
+  and placement retries.
+
 ### Updates
 
 Reverb asks the GitHub API for this repository's releases when you open the web page, at most every six hours. It sends
@@ -225,7 +256,7 @@ nothing about you or your library. When a newer release is out it shows the chan
 
 - **Update now** downloads that release's `app.py`, checks it compiles and reports the expected version, saves it as
   `update/app.py` in the config folder and restarts Reverb on it. In Docker the config folder is a volume, so the update
-  survives a restart. Reverb asks first if downloads are still running, because a restart interrupts them.
+  survives a restart. Reverb asks first if downloads are still running; interrupted jobs resume automatically after restart.
 - **Later** asks again next time you open the page. **Skip this version** stays quiet until the next release.
 
 **Settings → Updates** has the on/off switch, **Check now**, and **Roll back** to return to the version you installed
