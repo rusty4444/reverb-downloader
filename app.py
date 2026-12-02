@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.4.5"
+APP_VERSION = "0.5.0"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -140,6 +140,9 @@ def init_db():
             );
             """
         )
+        cols = {r[1] for r in db.execute("PRAGMA table_info(downloads)")}
+        if "torbox_id" not in cols:
+            db.execute("ALTER TABLE downloads ADD COLUMN torbox_id TEXT NOT NULL DEFAULT ''")
         # Mark any in-flight downloads from a previous container run as failed so Retry is available
         db.execute(
             "UPDATE downloads SET status='failed', detail='Interrupted by restart — click Retry', "
@@ -196,6 +199,13 @@ def get_settings():
         "updates": {
             "check": True,
         },
+        "torbox": {
+            "enabled": False,
+            "apiKey": "",
+            "mode": "smart",
+            "removeAfter": True,
+            "badge": True,
+        },
         "audiobookshelf": {
             "enabled": True,
             "url": "",
@@ -236,6 +246,15 @@ def get_settings():
             }
         elif k == "updates" and isinstance(val, dict):
             val = {"check": bool(val.get("check", True))}
+        elif k == "torbox" and isinstance(val, dict):
+            mode = str(val.get("mode") or "smart")
+            val = {
+                "enabled": bool(val.get("enabled", False)),
+                "apiKey": str(val.get("apiKey") or "").strip(),
+                "mode": mode if mode in ("smart", "cached", "always") else "smart",
+                "removeAfter": bool(val.get("removeAfter", True)),
+                "badge": bool(val.get("badge", True)),
+            }
         elif k == "indexers" and isinstance(val, dict):
             try:
                 min_s = max(0, int(val.get("minSeeders", 0)))
@@ -255,6 +274,10 @@ def public_settings():
     abs_cfg["apiKeySet"] = bool(abs_cfg.get("apiKey"))
     abs_cfg["apiKey"] = ""
     out["audiobookshelf"] = abs_cfg
+    tb_cfg = dict(out.get("torbox") or {})
+    tb_cfg["apiKeySet"] = bool(tb_cfg.get("apiKey"))
+    tb_cfg["apiKey"] = ""
+    out["torbox"] = tb_cfg
     return out
 
 # ---------------------------------------------------------------------------
@@ -601,6 +624,20 @@ def set_settings(new):
             _irc_client.reset_if_changed(cur_irc)
         except Exception:
             pass
+    if isinstance(new.get("torbox"), dict):
+        cur_tb = dict(current["torbox"])
+        inc = new["torbox"]
+        for flag in ("enabled", "removeAfter", "badge"):
+            if flag in inc:
+                cur_tb[flag] = bool(inc[flag])
+        if str(inc.get("mode") or "") in ("smart", "cached", "always"):
+            cur_tb["mode"] = str(inc["mode"])
+        # Write-only like the Audiobookshelf token: blank keeps the saved key.
+        if str(inc.get("apiKey") or "").strip():
+            cur_tb["apiKey"] = str(inc["apiKey"]).strip()
+        elif inc.get("apiKeyClear") is True:
+            cur_tb["apiKey"] = ""
+        current["torbox"] = cur_tb
     if isinstance(new.get("updates"), dict) and "check" in new["updates"]:
         current["updates"] = {"check": bool(new["updates"]["check"])}
     if current["format"] not in ("mp3", "m4b"):
@@ -683,6 +720,8 @@ def get_download(id):
 
 def delete_download(id):
     d = get_download(id)
+    if d and str(d.get("torbox_id") or "").strip():
+        threading.Thread(target=torbox_forget, args=(d,), daemon=True).start()
     with db_connect() as db:
         db.execute("DELETE FROM downloads WHERE id=?", (id,))
     if d and d.get("path"):
@@ -3386,6 +3425,527 @@ def _find_any_record(source, id):
 
 
 # ---------------------------------------------------------------------------
+# TorBox (optional): fetch torrents through a TorBox account instead of aria2c
+# ---------------------------------------------------------------------------
+#
+# Off by default. When on, TorBox downloads the torrent on its servers and Reverb
+# fetches only the audio files over HTTPS into the same temp folder aria2c would
+# have used, so grouping, M4B conversion and placement are unchanged.
+#
+# Modes:
+#   "smart"   TorBox when it already has the torrent cached, otherwise aria2c,
+#             and TorBox again if aria2c fails (no seeders, stalls, times out).
+#   "cached"  TorBox only for cached torrents; everything else uses aria2c.
+#   "always"  Every torrent goes through TorBox (aria2c is not used at all).
+#
+# The API key is write-only in /api/settings. Download links from /requestdl carry
+# the key as ?token=, so neither those URLs nor the CDN links they return are ever
+# logged or stored.
+
+TORBOX_API = os.environ.get("REVERB_TORBOX_API", "https://api.torbox.app").strip().rstrip("/")
+TORBOX_MODES = ("smart", "cached", "always")
+_TORBOX_UA = "Reverb/%s (+https://github.com/rusty4444/reverb-downloader)" % APP_VERSION
+_TORBOX_POLL_SECS = 5
+_TORBOX_MAX_WAIT = 12 * 3600
+_TORBOX_EXTRA_EXTS = {".jpg", ".jpeg", ".png", ".cue"}
+_torbox_cached_memo = {}   # info-hash -> (checked_at, bool)
+_TORBOX_MEMO_TTL = 1800
+_torbox_memo_lock = threading.Lock()
+
+
+class TorBoxError(RuntimeError):
+    def __init__(self, message, code="", status=0, retry_after=0):
+        super().__init__(message)
+        self.code = code or ""
+        self.status = status or 0
+        self.retry_after = retry_after or 0
+
+
+def torbox_config():
+    """The saved TorBox settings, or None when TorBox is off or has no key."""
+    cfg = get_settings().get("torbox") or {}
+    if not cfg.get("enabled") or not cfg.get("apiKey"):
+        return None
+    return cfg
+
+
+def _torbox_request(method, path, key, params=None, json_body=None, form=None, timeout=60, auth_header=True):
+    """Call the TorBox API and return its `data`. Raises TorBoxError with TorBox's
+    own user-facing `detail` on failure. The key never appears in an error."""
+    url = TORBOX_API + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
+    headers = {"User-Agent": _TORBOX_UA, "Accept": "application/json"}
+    if auth_header:
+        headers["Authorization"] = "Bearer " + key
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif form is not None:
+        boundary = "----reverb" + secrets.token_hex(12)
+        buf = io.BytesIO()
+        for name, value in form.items():
+            if value is None:
+                continue
+            buf.write(("--%s\r\n" % boundary).encode())
+            if isinstance(value, tuple):  # (filename, bytes, content type)
+                fname, blob, ctype = value
+                buf.write(('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (name, fname)).encode())
+                buf.write(("Content-Type: %s\r\n\r\n" % ctype).encode())
+                buf.write(blob)
+            else:
+                buf.write(('Content-Disposition: form-data; name="%s"\r\n\r\n' % name).encode())
+                buf.write(str(value).encode("utf-8"))
+            buf.write(b"\r\n")
+        buf.write(("--%s--\r\n" % boundary).encode())
+        data = buf.getvalue()
+        headers["Content-Type"] = "multipart/form-data; boundary=%s" % boundary
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    status, raw, hdrs = 0, b"", {}
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                status, raw, hdrs = r.status, r.read(), dict(r.headers)
+            break
+        except urllib.error.HTTPError as e:
+            status, hdrs = e.code, dict(e.headers or {})
+            try:
+                raw = e.read()
+            except Exception:
+                raw = b""
+            break
+        except (urllib.error.URLError, OSError):
+            if attempt:
+                raise TorBoxError("Could not reach TorBox.", "NETWORK")
+            time.sleep(2)
+    try:
+        body = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if status == 200 and body.get("success", True) is not False:
+        return body.get("data")
+    detail = str(body.get("detail") or "").strip() or ("TorBox answered with error %s." % status)
+    try:
+        retry_after = int(float(hdrs.get("Retry-After") or hdrs.get("retry-after") or 0))
+    except (TypeError, ValueError):
+        retry_after = 0
+    raise TorBoxError(detail[:300], str(body.get("error") or ""), status, retry_after)
+
+
+def torbox_test(api_key=None):
+    """Settings page check: is the key accepted? Blank key = the saved one."""
+    key = str(api_key or "").strip() or str((get_settings().get("torbox") or {}).get("apiKey") or "")
+    if not key:
+        return {"ok": False, "error": "Enter a TorBox API key first."}
+    try:
+        me = _torbox_request("GET", "/v1/api/user/me", key, timeout=20) or {}
+    except TorBoxError as e:
+        if e.status == 401:
+            return {"ok": False, "error": "TorBox did not accept that API key."}
+        return {"ok": False, "error": str(e)}
+    out = {"ok": True, "email": str(me.get("email") or "")}
+    if me.get("premium_expires_at"):
+        out["premium_expires_at"] = str(me.get("premium_expires_at"))
+    return out
+
+
+_B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+
+def _btih_from_magnet(magnet):
+    """Lower-case hex info-hash from a magnet link (hex or base32 form), or ''."""
+    m = re.search(r"urn:btih:([A-Za-z0-9]+)", str(magnet or ""))
+    if not m:
+        return ""
+    h = m.group(1)
+    if len(h) == 40 and re.fullmatch(r"[0-9A-Fa-f]{40}", h):
+        return h.lower()
+    if len(h) == 32:
+        try:
+            return base64.b32decode(h.upper()).hex()
+        except (binascii.Error, ValueError):
+            return ""
+    return ""
+
+
+def _torrent_info_hash(blob):
+    """SHA-1 info-hash of a .torrent file (hash of its bencoded `info` dict), or ''."""
+    def _skip(i):
+        c = blob[i:i + 1]
+        if c == b"i":
+            return blob.index(b"e", i) + 1
+        if c in (b"l", b"d"):
+            i += 1
+            while blob[i:i + 1] != b"e":
+                i = _skip(i)
+            return i + 1
+        colon = blob.index(b":", i)
+        return colon + 1 + int(blob[i:colon])
+    try:
+        if blob[:1] != b"d":
+            return ""
+        i = 1
+        while blob[i:i + 1] != b"e":
+            colon = blob.index(b":", i)
+            klen = int(blob[i:colon])
+            key = blob[colon + 1:colon + 1 + klen]
+            i = colon + 1 + klen
+            end = _skip(i)
+            if key == b"info":
+                return hashlib.sha1(blob[i:end]).hexdigest()
+            i = end
+    except (ValueError, IndexError):
+        return ""
+    return ""
+
+
+_TORBOX_TORRENT_SOURCES = ("knaben", "limetorrents", "audiobookbay", "piratebay", "magnet")
+
+
+def _record_info_hash(rec, resolve=False):
+    """Info-hash for a torrent search result. With resolve=True, AudioBook Bay and
+    LimeTorrents detail pages are fetched (cached) when the listing had no hash."""
+    if not rec:
+        return ""
+    src = str(rec.get("source") or "")
+    target = str(rec.get("audio_url") or "").strip()
+    h = _btih_from_magnet(target) if target.startswith("magnet:") else ""
+    if h or not resolve or not target:
+        return h
+    if src == "audiobookbay":
+        return (_abb_detail_info(str(rec.get("source_id") or ""), target) or "").lower()
+    if src in _INDEXER_DETAIL_SOURCES:
+        return _btih_from_magnet(_indexer_details_magnet(target))
+    return ""
+
+
+def torbox_check_cached(hashes, key):
+    """Set of the given info-hashes that TorBox already has cached."""
+    want = sorted({str(h).lower() for h in hashes if h})
+    now = time.time()
+    found, ask = set(), []
+    with _torbox_memo_lock:
+        for h in want:
+            memo = _torbox_cached_memo.get(h)
+            if memo and now - memo[0] < _TORBOX_MEMO_TTL:
+                if memo[1]:
+                    found.add(h)
+            else:
+                ask.append(h)
+    for i in range(0, len(ask), 100):
+        chunk = ask[i:i + 100]
+        data = _torbox_request("POST", "/v1/api/torrents/checkcached", key,
+                               params={"format": "object", "list_files": "false"},
+                               json_body={"hashes": chunk}, timeout=30) or {}
+        got = set()
+        if isinstance(data, dict):
+            got = {str(k).lower() for k in data.keys()} | {str((v or {}).get("hash") or "").lower() for v in data.values() if isinstance(v, dict)}
+        elif isinstance(data, list):
+            got = {str((v or {}).get("hash") or "").lower() for v in data if isinstance(v, dict)}
+        with _torbox_memo_lock:
+            for h in chunk:
+                _torbox_cached_memo[h] = (now, h in got)
+        found |= {h for h in chunk if h in got}
+    return found
+
+
+def torbox_cached_for_items(items, budget=15.0):
+    """Badge lookup for search results: [{source, source_id}] -> per-item cached flag.
+    `cached` is None when the item's hash could not be worked out in time."""
+    cfg = torbox_config()
+    if not cfg:
+        return {"enabled": False, "results": []}
+    picked = []
+    for it in (items or [])[:80]:
+        if not isinstance(it, dict):
+            continue
+        src, sid = str(it.get("source") or ""), str(it.get("source_id") or "")
+        if src in _TORBOX_TORRENT_SOURCES and sid:
+            picked.append((src, sid))
+    hashes = {}
+
+    def _resolve(pair):
+        return pair, _record_info_hash(_find_any_record(*pair), resolve=True)
+
+    if picked:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        futs = [pool.submit(_resolve, p) for p in picked]
+        try:
+            for fut in concurrent.futures.as_completed(futs, timeout=budget):
+                try:
+                    pair, h = fut.result()
+                    if h:
+                        hashes[pair] = h
+                except Exception:
+                    pass
+        except concurrent.futures.TimeoutError:
+            pass
+        pool.shutdown(wait=False, cancel_futures=True)
+    try:
+        cached = torbox_check_cached(hashes.values(), cfg["apiKey"]) if hashes else set()
+    except TorBoxError as e:
+        return {"enabled": True, "error": str(e), "results": []}
+    results = []
+    for src, sid in picked:
+        h = hashes.get((src, sid))
+        results.append({"source": src, "source_id": sid, "cached": (h in cached) if h else None})
+    return {"enabled": True, "results": results}
+
+
+def _torbox_find_by_hash(key, info_hash):
+    rows = _torbox_request("GET", "/v1/api/torrents/mylist", key,
+                           params={"bypass_cache": "true", "limit": 1000}, timeout=30) or []
+    for t in rows if isinstance(rows, list) else []:
+        if str(t.get("hash") or "").lower() == info_hash:
+            return t
+    return None
+
+
+def _torbox_add(d, key, target, only_if_cached=False):
+    """Add the torrent to TorBox; returns (torrent_id or None, hash). None id with
+    a hash means TorBox queued it behind the account's active-download limit."""
+    form = {"seed": "3", "allow_zip": "false", "name": (d.get("title") or "")[:190] or None}
+    if only_if_cached:
+        form["add_only_if_cached"] = "true"
+    if target.startswith("magnet:"):
+        form["magnet"] = target
+    else:
+        form["file"] = ("job.torrent", Path(target).read_bytes(), "application/x-bittorrent")
+    for attempt in range(4):
+        try:
+            data = _torbox_request("POST", "/v1/api/torrents/createtorrent", key, form=form, timeout=120) or {}
+            tid = data.get("torrent_id")
+            return (int(tid) if tid not in (None, "") else None), str(data.get("hash") or "").lower()
+        except TorBoxError as e:
+            if e.code == "RATE_LIMIT_EXCEEDED" and attempt < 3:
+                wait = max(60, min(3600, e.retry_after or 600))
+                update_download(d["id"], detail="TorBox: hourly add limit reached, trying again in %d min" % max(1, wait // 60))
+                time.sleep(wait)
+                continue
+            raise
+
+
+def _torbox_delete(key, torrent_id):
+    try:
+        _torbox_request("POST", "/v1/api/torrents/controltorrent", key,
+                        json_body={"torrent_id": int(torrent_id), "operation": "delete"}, timeout=30)
+    except Exception as e:
+        logging.info("TorBox delete of %s failed: %s", torrent_id, e)
+
+
+def torbox_forget(d):
+    """Remove a download's torrent from the TorBox account (best effort)."""
+    tid = str((d or {}).get("torbox_id") or "").strip()
+    cfg = get_settings().get("torbox") or {}
+    if tid and cfg.get("apiKey"):
+        _torbox_delete(cfg["apiKey"], tid)
+
+
+def _fmt_rate(bps):
+    s = _fmt_size_short(bps)
+    return (s + "/s") if s else ""
+
+
+def _torbox_wait(d, key, torrent_id, info_hash):
+    """Poll TorBox until the torrent's files are ready; returns the torrent object."""
+    start = time.monotonic()
+    while True:
+        if time.monotonic() - start > _TORBOX_MAX_WAIT:
+            raise RuntimeError("TorBox did not finish this torrent within 12 hours")
+        if torrent_id is None:
+            if not info_hash:
+                raise TorBoxError("TorBox queued the torrent but gave no hash to follow it by.")
+            t = _torbox_find_by_hash(key, info_hash)
+            if not t:
+                update_download(d["id"], progress_pct=0, detail="TorBox: queued behind your account's active downloads")
+                time.sleep(15)
+                continue
+            torrent_id = int(t["id"])
+            update_download(d["id"], torbox_id=str(torrent_id))
+        try:
+            t = _torbox_request("GET", "/v1/api/torrents/mylist", key,
+                                params={"id": torrent_id, "bypass_cache": "true"}, timeout=30) or {}
+        except TorBoxError as e:
+            if e.status == 404:
+                raise TorBoxError("The torrent is no longer in your TorBox account.", "ITEM_NOT_FOUND", 404)
+            if e.status in (429, 500, 502, 503) or e.code == "NETWORK":
+                time.sleep(max(_TORBOX_POLL_SECS, min(120, e.retry_after or 15)))
+                continue
+            raise
+        if isinstance(t, list):
+            t = t[0] if t else {}
+        state = str(t.get("download_state") or "").strip()
+        low = state.lower()
+        if t.get("download_present") and (t.get("download_finished") or t.get("files")):
+            return t
+        if "error" in low or "failed" in low:
+            raise TorBoxError("TorBox could not download this torrent (%s)" % state, "TORBOX_STATE")
+        try:
+            pct = max(0, min(99, int(float(t.get("progress") or 0) * 100)))
+        except (TypeError, ValueError):
+            pct = 0
+        parts = ["TorBox: %s %d%%" % ((state or "downloading").split(" (")[0], pct)]
+        rate = _fmt_rate(int(t.get("download_speed") or 0))
+        if rate:
+            parts.append(rate)
+        if t.get("seeds") is not None:
+            parts.append("%s seeders" % t.get("seeds"))
+        try:
+            eta = int(t.get("eta") or 0)
+        except (TypeError, ValueError):
+            eta = 0
+        if 0 < eta < 864000:
+            parts.append("~%s left" % (("%dh%02dm" % (eta // 3600, eta % 3600 // 60)) if eta >= 3600 else ("%dm%02ds" % (eta // 60, eta % 60))))
+        update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
+        time.sleep(_TORBOX_POLL_SECS)
+
+
+def _torbox_pick_files(files):
+    """Audio files (or archives when there is no audio) plus small extras such as covers."""
+    def _ext(f):
+        return Path(str(f.get("short_name") or f.get("name") or "")).suffix.lower()
+    audio = [f for f in files if _ext(f) in _IRC_AUDIO_EXTS]
+    main = audio or [f for f in files if _ext(f) in _IRC_ARCHIVE_EXTS]
+    extras = [f for f in files if _ext(f) in _TORBOX_EXTRA_EXTS and int(f.get("size") or 0) < 25 * 1024 * 1024]
+    return main, extras
+
+
+def _torbox_rel_path(f):
+    """Safe relative path for a TorBox file, keeping the torrent's own folders."""
+    raw = str(f.get("name") or f.get("short_name") or "file").replace("\\", "/")
+    parts = [p for p in raw.split("/") if p not in ("", ".", "..")]
+    parts = [re.sub(r'[\x00-\x1f<>:"|?*]', "_", p)[:200] for p in parts] or ["file"]
+    return Path(*parts)
+
+
+def _torbox_fetch_file(d, key, torrent_id, f, dest, progress):
+    """Fetch one TorBox file with resume. `progress(delta_bytes)` reports bytes written."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    want = int(f.get("size") or 0)
+    for attempt in range(4):
+        have = dest.stat().st_size if dest.exists() else 0
+        if want and have >= want:
+            return
+        # requestdl takes the key as ?token= (documented); the URL is never logged.
+        link = _torbox_request("GET", "/v1/api/torrents/requestdl", key, params={
+            "token": key, "torrent_id": torrent_id, "file_id": f.get("id"), "zip_link": "false",
+        }, timeout=60, auth_header=False)
+        if not isinstance(link, str) or not link.startswith("http"):
+            raise TorBoxError("TorBox gave no download link for %s" % _torbox_rel_path(f).name)
+        headers = {**HTTP_HEADERS}
+        if have:
+            headers["Range"] = "bytes=%d-" % have
+        try:
+            with urllib.request.urlopen(urllib.request.Request(link, headers=headers), timeout=TIMEOUT) as r:
+                mode = "ab" if (have and r.status == 206) else "wb"
+                if mode == "wb" and have:
+                    progress(-have)
+                with open(dest, mode) as out:
+                    while True:
+                        chunk = r.read(1024 * 512)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        progress(len(chunk))
+            if not want or dest.stat().st_size >= want:
+                return
+        except urllib.error.HTTPError as e:
+            if attempt == 3:
+                raise RuntimeError("TorBox file download failed (HTTP %s)" % e.code)
+        except (urllib.error.URLError, OSError) as e:
+            if attempt == 3:
+                raise RuntimeError("TorBox file download failed: %s" % getattr(e, "reason", e))
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError("TorBox file download was incomplete: %s" % _torbox_rel_path(f).name)
+
+
+def _torbox_download(d, target, dl_dir, cfg, only_if_cached=False):
+    """Get the torrent's audio into dl_dir through TorBox. Returns True when done,
+    False when only_if_cached is set and TorBox does not have it cached."""
+    key = cfg["apiKey"]
+    info_hash = _btih_from_magnet(target) if target.startswith("magnet:") else ""
+    if not info_hash and not target.startswith("magnet:"):
+        try:
+            info_hash = _torrent_info_hash(Path(target).read_bytes())
+        except OSError:
+            info_hash = ""
+    torrent_id = None
+    prev = str(d.get("torbox_id") or "").strip()
+    if prev.isdigit():
+        # A Retry (or restart) carries on with the torrent already in the account.
+        try:
+            t = _torbox_request("GET", "/v1/api/torrents/mylist", key,
+                                params={"id": int(prev), "bypass_cache": "true"}, timeout=30)
+            if t:
+                torrent_id = int(prev)
+        except TorBoxError as e:
+            if e.status != 404:
+                raise
+    if torrent_id is None:
+        update_download(d["id"], progress_pct=0, detail="TorBox: checking cache…" if only_if_cached else "TorBox: adding torrent…")
+        try:
+            torrent_id, h = _torbox_add(d, key, target, only_if_cached=only_if_cached)
+        except TorBoxError as e:
+            if only_if_cached and (e.code == "DOWNLOAD_NOT_CACHED" or e.status == 404):
+                return False
+            if e.code == "DUPLICATE_ITEM" and info_hash:
+                t = _torbox_find_by_hash(key, info_hash)
+                if not t:
+                    raise
+                torrent_id, h = int(t["id"]), info_hash
+            else:
+                raise
+        info_hash = h or info_hash
+        if torrent_id is not None:
+            update_download(d["id"], torbox_id=str(torrent_id))
+    t = _torbox_wait(d, key, torrent_id, info_hash)
+    torrent_id = int(t.get("id") or torrent_id)
+    update_download(d["id"], torbox_id=str(torrent_id))
+    files = [f for f in (t.get("files") or []) if isinstance(f, dict)]
+    main, extras = _torbox_pick_files(files)
+    if not main:
+        raise RuntimeError("The torrent on TorBox has no supported audio files")
+    total = sum(int(f.get("size") or 0) for f in main) or 0
+    state = {"done": 0, "last": 0.0, "t0": time.monotonic()}
+    n = len(main)
+
+    def _progress_for(idx):
+        def _p(delta):
+            state["done"] += delta
+            now = time.monotonic()
+            if now - state["last"] < 1.5:
+                return
+            state["last"] = now
+            pct = min(99, int(state["done"] * 100 / total)) if total else None
+            rate = _fmt_rate(int(state["done"] / max(1.0, now - state["t0"])))
+            detail = "TorBox: fetching file %d/%d" % (idx, n)
+            if pct is not None:
+                detail += " · %d%%" % pct
+            if rate:
+                detail += " · " + rate
+            update_download(d["id"], progress_pct=pct, detail=detail)
+        return _p
+
+    for i, f in enumerate(main, 1):
+        _torbox_fetch_file(d, key, torrent_id, f, dl_dir / _torbox_rel_path(f), _progress_for(i))
+    for f in extras:
+        try:
+            _torbox_fetch_file(d, key, torrent_id, f, dl_dir / _torbox_rel_path(f), lambda _x: None)
+        except Exception:
+            pass
+    return True
+
+
+def _torbox_detail_error(e):
+    msg = str(e)
+    return msg if msg.lower().startswith("torbox") else "TorBox: " + msg
+
+
+
+# ---------------------------------------------------------------------------
 # Multi-book torrent handling
 # ---------------------------------------------------------------------------
 
@@ -3413,6 +3973,9 @@ def _common_audio_ancestor(audio_files):
     return common
 
 
+_TRACK_NUM_EDGES_RE = re.compile(r"^(?:[\s._\-\[\]()#]*\d{1,4})+[\s._\-\[\]()]*|[\s._\-\[\]()#]*\d{1,4}[\s._\-\[\]()]*$")
+
+
 def _flat_groups(audio_files, fallback_title=""):
     """Group flat files by their inferred book stem.
 
@@ -3430,6 +3993,9 @@ def _flat_groups(audio_files, fallback_title=""):
             stem = name[:m.start()].rstrip(" -_.:\t").strip()
         else:
             stem = name  # no chapter marker -> the filename is the book title
+        # Track numbers are not titles: "01 - Chapter 1" and "Dune 02" must not
+        # become books called "01" or split from "Dune 01".
+        stem = _TRACK_NUM_EDGES_RE.sub("", stem).strip()
         key = stem.lower() if stem else "__chaptered__"
         if key not in by_key:
             by_key[key] = {"title": stem or fallback_title or p.stem, "files": []}
@@ -3569,12 +4135,148 @@ def _place_collection_book(d, author, group_title, files, tmp_dir, fmt):
     return str(first_out), first_fmt, total_bytes, "Done (%d files)" % len(files)
 
 
-def _download_torrent(d):
-    """Download a torrent via built-in aria2c with --seed-time=0 (no seeding),
-    immediately delete torrent metadata/temp files, and hand off audio files to
-    Reverb's standard placement / chaptered M4B pipeline."""
-    if shutil.which("aria2c") is None:
+def _aria2_download(d, aria_input, dl_dir):
+    """Fetch a torrent into dl_dir with the built-in aria2c (no seeding)."""
+    cmd = [
+        "aria2c",
+        "--dir", str(dl_dir),
+        "--seed-time=0",
+        "--bt-seed-unverified=false",
+        "--enable-dht=true",
+        "--enable-peer-exchange=true",
+        "--bt-enable-lpd=false",
+        "--max-connection-per-server=4",
+        "--bt-max-peers=60",
+        "--bt-stop-timeout=300",
+        "--summary-interval=2",
+        "--console-log-level=warn",
+        "--allow-overwrite=true",
+        "--file-allocation=none",
+        "--follow-torrent=true",
+        aria_input,
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    last_lines = []
+    last_emit = 0.0
+    start_ts = time.monotonic()
+    timeout = 7200
+    try:
+        for raw_line in proc.stdout:
+            if time.monotonic() - start_ts > timeout:
+                proc.kill()
+                raise RuntimeError("Torrent download timed out")
+            line = raw_line.strip()
+            if not line:
+                continue
+            last_lines.append(line)
+            if len(last_lines) > 20:
+                last_lines.pop(0)
+            # Parse aria2c progress lines like: [#abc 123MiB/456MiB(27%) CN:12 SD:5 DL:4.2MiB ETA:1m12s]
+            m_pct = re.search(r"\((\d{1,3})%\)", line)
+            m_dl = re.search(r"DL:([^\s\]]+)", line)
+            m_cn = re.search(r"CN:(\d+)", line)
+            m_sd = re.search(r"SD:(\d+)", line)
+            m_eta = re.search(r"ETA:([^\s\]]+)", line)
+            now = time.monotonic()
+            if m_pct and (now - last_emit >= 1.5):
+                last_emit = now
+                pct = min(99, max(0, int(m_pct.group(1))))
+                parts = [f"Downloading {pct}%"]
+                if m_dl:
+                    parts.append(f"{m_dl.group(1)}/s")
+                if m_sd and m_cn:
+                    seeders = int(m_sd.group(1))
+                    leechers = max(0, int(m_cn.group(1)) - seeders)
+                    parts.append(f"{seeders} seeders / {leechers} leechers")
+                elif m_sd:
+                    parts.append(f"{m_sd.group(1)} seeders")
+                elif m_cn:
+                    parts.append(f"{m_cn.group(1)} peers")
+                if m_eta:
+                    parts.append(f"~{m_eta.group(1)} left")
+                update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
+        proc.wait(timeout=60)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+    if proc.returncode != 0:
+        err_tail = next((x for x in reversed(last_lines) if "error" in x.lower() or "timeout" in x.lower()), last_lines[-1] if last_lines else "aria2c failed")
+        raise RuntimeError("Torrent download failed: %s" % err_tail[:240])
+
+    # Immediately purge any .torrent / .aria2 metadata files (zero seeding, clean exit)
+    for meta_f in dl_dir.rglob("*"):
+        if meta_f.is_file() and meta_f.suffix.lower() in (".torrent", ".aria2"):
+            try:
+                meta_f.unlink()
+            except Exception:
+                pass
+
+
+def _torrent_fetch_stage(d, aria_input, dl_dir, ctx):
+    """Fill dl_dir with the torrent's files: TorBox and/or aria2c, per Settings."""
+    tb = torbox_config()
+    mode = (tb or {}).get("mode", "smart")
+    have_aria = shutil.which("aria2c") is not None
+    if tb and (mode == "always" or not have_aria):
+        ctx["torbox"] = True
+        _torbox_download(d, aria_input, dl_dir, tb)
+        return
+    if tb:
+        ctx["torbox"] = True
+        try:
+            if _torbox_download(d, aria_input, dl_dir, tb, only_if_cached=True):
+                return
+        except TorBoxError as e:
+            # TorBox unreachable or refusing: these modes still have aria2c, so carry on.
+            if str(d.get("torbox_id") or "") or get_download(d["id"]).get("torbox_id"):
+                raise
+            logging.info("TorBox cache check failed, using aria2c: %s", e)
+        ctx["torbox"] = False
+    if not have_aria:
         raise RuntimeError("aria2c is not installed in this container")
+    if tb:
+        update_download(d["id"], progress_pct=0, detail="Not cached on TorBox, fetching torrent metadata…")
+    try:
+        _aria2_download(d, aria_input, dl_dir)
+    except Exception as e:
+        if not (tb and mode == "smart"):
+            raise
+        update_download(d["id"], progress_pct=0, detail="aria2c failed (%s), trying TorBox" % str(e)[:80])
+        shutil.rmtree(dl_dir, ignore_errors=True)
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        ctx["torbox"] = True
+        _torbox_download(d, aria_input, dl_dir, tb)
+
+
+def _download_torrent(d):
+    """Download a torrent (aria2c and/or TorBox), then place it in the library.
+    A TorBox copy is removed from the account once the book is in place."""
+    ctx = {"torbox": False}
+    try:
+        _download_torrent_inner(d, ctx)
+    except TorBoxError as e:
+        if e.code == "TORBOX_STATE" and (get_settings().get("torbox") or {}).get("removeAfter", True):
+            torbox_forget(get_download(d["id"]))
+            update_download(d["id"], torbox_id="")
+        raise RuntimeError(_torbox_detail_error(e))
+    if ctx["torbox"] and (get_settings().get("torbox") or {}).get("removeAfter", True):
+        torbox_forget(get_download(d["id"]))
+        update_download(d["id"], torbox_id="")
+
+
+def _download_torrent_inner(d, ctx):
+    """Fetch a torrent (see _torrent_fetch_stage), delete torrent metadata/temp
+    files, and hand off audio files to Reverb's standard placement / chaptered
+    M4B pipeline."""
     target = (d.get("audio_url") or "").strip()
     if not target:
         rec = _find_any_record(d.get("source", ""), d["source_id"])
@@ -3595,88 +4297,7 @@ def _download_torrent(d):
         update_download(d["id"], detail="Fetching torrent metadata…", progress_pct=0)
         aria_input = _resolve_torrent_magnet_or_file(target, tmp_dir)
 
-        cmd = [
-            "aria2c",
-            "--dir", str(dl_dir),
-            "--seed-time=0",
-            "--bt-seed-unverified=false",
-            "--enable-dht=true",
-            "--enable-peer-exchange=true",
-            "--bt-enable-lpd=false",
-            "--max-connection-per-server=4",
-            "--bt-max-peers=60",
-            "--bt-stop-timeout=300",
-            "--summary-interval=2",
-            "--console-log-level=warn",
-            "--allow-overwrite=true",
-            "--file-allocation=none",
-            "--follow-torrent=true",
-            aria_input,
-        ]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        last_lines = []
-        last_emit = 0.0
-        start_ts = time.monotonic()
-        timeout = 7200
-        try:
-            for raw_line in proc.stdout:
-                if time.monotonic() - start_ts > timeout:
-                    proc.kill()
-                    raise RuntimeError("Torrent download timed out")
-                line = raw_line.strip()
-                if not line:
-                    continue
-                last_lines.append(line)
-                if len(last_lines) > 20:
-                    last_lines.pop(0)
-                # Parse aria2c progress lines like: [#abc 123MiB/456MiB(27%) CN:12 SD:5 DL:4.2MiB ETA:1m12s]
-                m_pct = re.search(r"\((\d{1,3})%\)", line)
-                m_dl = re.search(r"DL:([^\s\]]+)", line)
-                m_cn = re.search(r"CN:(\d+)", line)
-                m_sd = re.search(r"SD:(\d+)", line)
-                m_eta = re.search(r"ETA:([^\s\]]+)", line)
-                now = time.monotonic()
-                if m_pct and (now - last_emit >= 1.5):
-                    last_emit = now
-                    pct = min(99, max(0, int(m_pct.group(1))))
-                    parts = [f"Downloading {pct}%"]
-                    if m_dl:
-                        parts.append(f"{m_dl.group(1)}/s")
-                    if m_sd and m_cn:
-                        seeders = int(m_sd.group(1))
-                        leechers = max(0, int(m_cn.group(1)) - seeders)
-                        parts.append(f"{seeders} seeders / {leechers} leechers")
-                    elif m_sd:
-                        parts.append(f"{m_sd.group(1)} seeders")
-                    elif m_cn:
-                        parts.append(f"{m_cn.group(1)} peers")
-                    if m_eta:
-                        parts.append(f"~{m_eta.group(1)} left")
-                    update_download(d["id"], progress_pct=pct, detail=" · ".join(parts))
-            proc.wait(timeout=60)
-        finally:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-
-        if proc.returncode != 0:
-            err_tail = next((x for x in reversed(last_lines) if "error" in x.lower() or "timeout" in x.lower()), last_lines[-1] if last_lines else "aria2c failed")
-            raise RuntimeError("Torrent download failed: %s" % err_tail[:240])
-
-        # Immediately purge any .torrent / .aria2 metadata files (zero seeding, clean exit)
-        for meta_f in dl_dir.rglob("*"):
-            if meta_f.is_file() and meta_f.suffix.lower() in (".torrent", ".aria2"):
-                try:
-                    meta_f.unlink()
-                except Exception:
-                    pass
+        _torrent_fetch_stage(d, aria_input, dl_dir, ctx)
 
         # Collect downloaded audio files (or extract audio archives if torrent contained .zip/.rar/.7z)
         audio_files = sorted(
@@ -5159,6 +5780,7 @@ def server_info(key_meta=None):
         "format": s["format"],
         "sources": [{"id": k, "label": _SOURCE_LABELS.get(k, k)} for k, on in s["sources"].items() if on],
         "audiobookshelf": bool(abs_cfg.get("enabled") and abs_cfg.get("url") and abs_cfg.get("apiKey")),
+        "torbox": bool((s.get("torbox") or {}).get("enabled") and (s.get("torbox") or {}).get("apiKey")),
         "key_name": (key_meta or {}).get("name", ""),
     }
 
@@ -5250,8 +5872,8 @@ HTML = """<!DOCTYPE html>
   .form-group { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 18px 6px; margin-bottom: 14px; }
   .form-group h3 { margin: 0 0 12px; font-size: 0.95rem; }
   .form-group label { display: block; color: var(--muted); font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; margin: 10px 0 5px; }
-  .form-group input[type=text], .form-group select { width: 100%; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); padding: 10px 12px; border-radius: 9px; font-size: 0.95rem; font-family: ui-monospace, monospace; outline: none; }
-  .form-group input[type=text]:focus { border-color: var(--amber); }
+  .form-group input[type=text], .form-group input[type=password], .form-group select { width: 100%; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); padding: 10px 12px; border-radius: 9px; font-size: 0.95rem; font-family: ui-monospace, monospace; outline: none; }
+  .form-group input[type=text]:focus, .form-group input[type=password]:focus { border-color: var(--amber); }
   .radio-row { display: flex; gap: 10px; margin-top: 4px; }
   .radio-row label { flex: 1; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; text-transform: none; letter-spacing: 0; font-size: 0.9rem; color: var(--text); font-weight: 600; text-align: center; }
   .radio-row label.on { border-color: var(--amber); background: rgba(245,158,11,0.12); color: var(--amber-light); }
@@ -5304,6 +5926,7 @@ HTML = """<!DOCTYPE html>
   .card .t { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .card .a { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card .stat { color: var(--muted); font-size: 0.7rem; margin-top: 4px; font-weight: 600; }
+  .card .stat.tb-cached { color: var(--amber); }
   .rail-btn { position: absolute; top: 36%; transform: translateY(-50%); z-index: 5; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: rgba(28,25,23,0.92); color: var(--text); font-size: 1.1rem; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(0,0,0,0.45); }
   .rail-btn:hover { border-color: var(--amber); color: var(--amber-light); }
   .rail-btn.prev { left: -10px; }
@@ -5461,7 +6084,27 @@ async function doSearch(q) {
     if (!books.length) { $('#results').innerHTML = `${errHtml}<div class="empty"><p>No matches found.</p><p class="hint">Try a title or author — or check another source.</p></div>`; return; }
     $('#results').innerHTML = `${errHtml}<div class="grid">${books.map(bookCard).join('')}</div>`;
     $$('#results .card').forEach(c => c.onclick = () => openBook(c.dataset.source, c.dataset.id));
+    if (j.torbox_badges) torboxBadges(books, query);
   } catch (e) { $('#results').innerHTML = `<div class="empty"><p>Search failed: ${escapeHtml(e.message)}</p></div>`; }
+}
+
+const TORBOX_SOURCES = ['knaben', 'limetorrents', 'audiobookbay', 'piratebay', 'magnet'];
+async function torboxBadges(books, query) {
+  const items = books.filter(b => TORBOX_SOURCES.includes(b.source)).map(b => ({ source: b.source, source_id: b.source_id }));
+  if (!items.length) return;
+  let r;
+  try { r = await api('/api/torbox/cached', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ items }) }); }
+  catch (e) { return; }
+  if (state.query !== query || !r || !r.results) return;
+  r.results.forEach(x => {
+    if (!x.cached) return;
+    $$('#results .card').forEach(c => {
+      if (c.dataset.source === x.source && c.dataset.id === x.source_id) {
+        const slot = c.querySelector('.tb-slot');
+        if (slot) slot.innerHTML = '<div class="stat tb-cached" title="TorBox already has this torrent, so it downloads straight away">&#9889; Cached on TorBox</div>';
+      }
+    });
+  });
 }
 
 function coverSrc(url) {
@@ -5495,6 +6138,7 @@ function bookCard(b) {
       ${b.duration_sec ? `<div class="d">${b.duration_estimated ? '~' : ''}${fmtDuration(b.duration_sec)}${(_isTorrentish(b.source) && b.category) ? ' · ' + escapeHtml(b.category) : ''}</div>` : ((_isTorrentish(b.source) && b.category) ? `<div class="d">${escapeHtml(b.category)}</div>` : '')}
       ${b.stat ? `<div class="stat">${escapeHtml(b.stat)}</div>` : ''}
       ${b.in_library ? `<div class="stat" style="color:var(--green)">In your library</div>` : ''}
+      <div class="tb-slot"></div>
       <div style="margin-top:6px"><span class="source-tag ${escapeHtml(b.source)}">${escapeHtml(sourceLabel(b.source))}</span></div>
     </div>
   </div>`;
@@ -5838,6 +6482,34 @@ async function renderSettings() {
       <div class="hint">All indexers are searched natively by Reverb — no external proxy. Downloads via built-in <code>aria2c</code> with <b>no seeding</b> (deleted immediately after moving audio into your library). You can also paste any <code>magnet:?</code> link directly in Search.</div>
     </div>
     <div class="form-group">
+      <h3>TorBox (optional)</h3>
+      <div class="toggle-row" style="margin:10px 0">
+        <div class="toggle ${(s.torbox && s.torbox.enabled) ? 'on' : ''}" id="tbEnabledToggle"><div class="knob"></div></div>
+        <span>Download torrents through TorBox</span>
+      </div>
+      <label for="tbKey">API key</label>
+      <input type="password" id="tbKey" value="" autocomplete="off" placeholder="${(s.torbox && s.torbox.apiKeySet) ? 'Saved. Leave blank to keep it.' : 'TorBox API key'}">
+      <div style="display:flex;gap:10px;align-items:center;margin-top:8px">
+        <button type="button" class="btn secondary" id="tbTest" style="padding:7px 14px;font-size:0.82rem">Test connection</button>
+        <span id="tbTestResult" class="hint" style="margin:0"></span>
+      </div>
+      <label for="tbMode" style="margin-top:8px">When to use TorBox</label>
+      <select id="tbMode">
+        <option value="smart" ${(!s.torbox || s.torbox.mode === 'smart' || !s.torbox.mode) ? 'selected' : ''}>Cached torrents, and when aria2c fails (recommended)</option>
+        <option value="cached" ${(s.torbox && s.torbox.mode === 'cached') ? 'selected' : ''}>Cached torrents only</option>
+        <option value="always" ${(s.torbox && s.torbox.mode === 'always') ? 'selected' : ''}>Every torrent</option>
+      </select>
+      <div class="toggle-row" style="margin-top:10px">
+        <div class="toggle ${(!s.torbox || s.torbox.removeAfter !== false) ? 'on' : ''}" id="tbRemoveToggle"><div class="knob"></div></div>
+        <span>Remove the torrent from TorBox once the book is in your library</span>
+      </div>
+      <div class="toggle-row" style="margin-top:8px">
+        <div class="toggle ${(!s.torbox || s.torbox.badge !== false) ? 'on' : ''}" id="tbBadgeToggle"><div class="knob"></div></div>
+        <span>Mark search results that TorBox has cached</span>
+      </div>
+      <div class="hint">Optional. TorBox downloads the torrent on its servers and Reverb fetches only the audio files over HTTPS, so this server opens no torrent connections for those books. Cached torrents arrive straight away. TorBox allows 60 uncached torrents an hour per key, and your plan's size and download limits apply. The key is stored on this server only. Find it at torbox.app, Settings, API key.</div>
+    </div>
+    <div class="form-group">
       <h3>IRC</h3>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
         <button type="button" class="btn secondary" id="presetIrchighway" style="padding:6px 12px;font-size:0.8rem">Preset: IRCHighway (#ebooks)</button>
@@ -5974,6 +6646,21 @@ async function renderSettings() {
   let indexerCfg = { minSeeders: (s.indexers && s.indexers.minSeeders) || 0 };
   let absCfg = { enabled: true, url: '', libraryId: '', provider: 'audible', ...(s.audiobookshelf || {}), apiKey: '' };
   delete absCfg.apiKeySet;
+  let tbCfg = { enabled: false, mode: 'smart', removeAfter: true, badge: true, ...(s.torbox || {}), apiKey: '' };
+  delete tbCfg.apiKeySet;
+  $('#tbEnabledToggle').onclick = () => { tbCfg.enabled = !tbCfg.enabled; $('#tbEnabledToggle').classList.toggle('on', tbCfg.enabled); };
+  $('#tbRemoveToggle').onclick = () => { tbCfg.removeAfter = !tbCfg.removeAfter; $('#tbRemoveToggle').classList.toggle('on', tbCfg.removeAfter); };
+  $('#tbBadgeToggle').onclick = () => { tbCfg.badge = !tbCfg.badge; $('#tbBadgeToggle').classList.toggle('on', tbCfg.badge); };
+  $('#tbKey').addEventListener('input', e => tbCfg.apiKey = e.target.value.trim());
+  $('#tbMode').addEventListener('change', e => tbCfg.mode = e.target.value);
+  $('#tbTest').onclick = async () => {
+    const out = $('#tbTestResult');
+    out.textContent = 'Testing…';
+    try {
+      const r = await api('/api/torbox/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ apiKey: tbCfg.apiKey }) });
+      out.textContent = r.ok ? ('Connected' + (r.email ? ' as ' + r.email : '') + '.') : (r.error || 'Could not connect.');
+    } catch (e) { out.textContent = 'Test failed: ' + e.message; }
+  };
   $$('.radio-row label').forEach(l => l.onclick = () => {
     fmt = l.dataset.fmt;
     $$('.radio-row label').forEach(x => x.classList.toggle('on', x === l));
@@ -6037,9 +6724,10 @@ async function renderSettings() {
   $('#saveSettings').onclick = async () => {
     $('#saveSettings').disabled = true;
     try {
-      await api('/api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ libraryPath: libPath, format: fmt, sources: sources, irc: ircCfg, indexers: indexerCfg, audiobookshelf: absCfg })});
+      await api('/api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ libraryPath: libPath, format: fmt, sources: sources, irc: ircCfg, indexers: indexerCfg, audiobookshelf: absCfg, torbox: tbCfg })});
       toast('Settings saved');
-      state.settings = { ...s, libraryPath: libPath, format: fmt, sources, irc: ircCfg, indexers: indexerCfg, audiobookshelf: absCfg };
+      if (tbCfg.apiKey) { tbCfg.apiKeySet = true; tbCfg.apiKey = ''; $('#tbKey').value = ''; $('#tbKey').placeholder = 'Saved. Leave blank to keep it.'; }
+      state.settings = { ...s, libraryPath: libPath, format: fmt, sources, irc: ircCfg, indexers: indexerCfg, audiobookshelf: absCfg, torbox: tbCfg };
     } catch (e) { toast('Failed to save: ' + e.message); }
     $('#saveSettings').disabled = false;
   };
@@ -6275,6 +6963,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "Invalid access key" if key else "Access key required", "auth": "key"}, 401)
             return None
         if client and (route.startswith("/api/keys") or route.startswith("/api/audiobookshelf")
+                       or route == "/api/torbox/test"
                        or route.startswith("/api/update/") or route in ("/api/settings", "/api/auth")):
             self._send_json({"error": "Not available to app keys"}, 403)
             return None
@@ -6395,7 +7084,9 @@ class Handler(BaseHTTPRequestHandler):
             owned = owned_index()
             for b in books:
                 b["in_library"] = is_owned(b, owned)
-            return self._send_json({"books": books, "errors": errors})
+            tb = s.get("torbox") or {}
+            return self._send_json({"books": books, "errors": errors,
+                                    "torbox_badges": bool(tb.get("enabled") and tb.get("apiKey") and tb.get("badge", True))})
         if route == "/api/cover":
             src = get("src").strip()
             if not src or not src.startswith("http"):
@@ -6584,6 +7275,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(rollback_update())
             except UpdateError as e:
                 return self._send_json({"error": str(e)}, e.status)
+        if route == "/api/torbox/test":
+            body = self._read_body()
+            return self._send_json(torbox_test(body.get("apiKey")))
+        if route == "/api/torbox/cached":
+            body = self._read_body()
+            return self._send_json(torbox_cached_for_items(body.get("items") or []))
         if route == "/api/audiobookshelf/test":
             body = self._read_body()
             return self._send_json(abs_test(body.get("url"), body.get("apiKey")))

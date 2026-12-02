@@ -20,6 +20,7 @@ converts it to a chaptered M4B and files it as `Author/Title/` in the folder you
 - **Discover.** Popular, trending and new books and genre shelves from the catalogues you have switched on.
 - **Search** across every enabled catalogue at once, with size, running time and (for torrents) seeders and leechers.
 - **Download queue** with live progress, retry, and a built-in torrent client (aria2) that never seeds.
+- **TorBox** (optional). Send torrents through your [TorBox](https://torbox.app/) account instead of the built-in client, and see which search results TorBox already has cached.
 - **Converts to M4B** with chapters, cover art and title/author tags, or keeps MP3 if you prefer.
 - **Tidy library.** Books are saved as `Author/Title/`. A download that turns out to hold several books is split into one folder per book.
 - **Audiobookshelf integration** (optional). Finished books are picked up and matched automatically, books you already own are left out of Discover, and search results you already have are marked "In your library".
@@ -147,7 +148,9 @@ Everything is in **Settings** in the web page.
    In Audiobookshelf the token is under *Settings → Users → your user*. With this set, Reverb asks Audiobookshelf to
    pick up and match each finished book, hides books you already own from Discover and marks them in search.
    The token is stored on your server and is never sent back to the browser.
-5. **Access keys** (optional). Create a key for each app that should use the server. A key is shown once.
+5. **TorBox** (optional). Paste your TorBox API key, press **Test connection** and choose when to use it. See
+   [TorBox](#torbox).
+6. **Access keys** (optional). Create a key for each app that should use the server. A key is shown once.
 
 ### Catalogues
 
@@ -155,12 +158,37 @@ Everything is in **Settings** in the web page.
 | --- | --- | --- |
 | LibriVox | On | Volunteer recordings of public-domain books, via the Internet Archive |
 | Full Audiobooks, Golden Audiobooks | Off | Third-party streaming catalogues |
-| Knaben, LimeTorrents, AudioBook Bay, The Pirate Bay | Off | Third-party torrent indexes. Downloads use the built-in aria2 client and are never seeded |
+| Knaben, LimeTorrents, AudioBook Bay, The Pirate Bay | Off | Third-party torrent indexes. Downloads use the built-in aria2 client, which never seeds, or [TorBox](#torbox) if you set it up |
 | IRC | Off | An IRC book channel of your choice (server, channel and nickname are yours to set) |
 
 Reverb does not operate, mirror or endorse any of these services and has no control over what they list. Whether a
 particular book may be downloaded depends on the book and on where you live. Check before you switch a catalogue on, and
 see the notice at the top of this page.
+
+### TorBox
+
+[TorBox](https://torbox.app/) is a paid service (with a limited free plan) that downloads torrents on its own servers.
+With a TorBox API key in **Settings → TorBox**, Reverb hands torrents to TorBox and then fetches only the audio files
+(and cover) over HTTPS. Your server opens no torrent connections for those books. The rest is unchanged: collections
+are still split into books, converted and saved as `Author/Title/`.
+
+**When to use TorBox** has three choices:
+
+| Choice | What happens |
+| --- | --- |
+| Cached torrents, and when aria2c fails (default) | Torrents TorBox already has are fetched from TorBox straight away. Anything else goes to the built-in aria2 client, and to TorBox if aria2 finds no seeders, stalls or times out |
+| Cached torrents only | TorBox for cached torrents. Everything else uses aria2 |
+| Every torrent | Every torrent goes through TorBox. aria2 is not needed |
+
+- **Cached on TorBox.** With **Mark search results that TorBox has cached** on, torrent results TorBox already holds
+  show a ⚡ badge a moment after the results appear. AudioBook Bay and some LimeTorrents results need their detail page
+  read first, so their badges can take a few seconds.
+- **Remove the torrent from TorBox once the book is in your library** is on by default. Turn it off to keep a copy in
+  your TorBox account. Deleting a download in Reverb also removes its torrent from TorBox.
+- Retry carries on with the torrent already in your TorBox account instead of adding it again.
+- TorBox's limits apply: 60 uncached torrents an hour per key, plus your plan's size, monthly and active-download
+  limits. When the hourly limit is reached, Reverb waits and tries again. Other limits show as the download's error.
+- The key is stored on your server and is never sent back to the browser. File links from TorBox are not logged.
 
 ### Updates
 
@@ -198,12 +226,13 @@ queue downloads, read the queue and use the library file actions; it cannot read
 
 | Call | Purpose |
 | --- | --- |
-| `GET /api/client/info` | Server name, version, library folder, enabled catalogues |
+| `GET /api/client/info` | Server name, version, library folder, enabled catalogues, whether TorBox is on |
 | `GET /api/client/search?q=&source=` | Search (`source=all` or a catalogue id) |
 | `GET /api/client/discover?view=overview\|popular\|new\|trending\|genre&genre=` | Discover shelves |
 | `POST /api/client/downloads` `{source, source_id, format?}` | Queue a search result |
 | `GET /api/client/downloads` | The queue, with status and progress |
 | `GET /api/client/library`, `POST /api/client/library/rename\|split\|delete` | Books on the server and file actions |
+| `POST /api/client/torbox/cached` `{items: [{source, source_id}]}` | Which torrent results TorBox has cached (`cached`: true, false, or null when unknown). Search returns `torbox_badges: true` when this is worth asking |
 
 [Yarn](https://samrusselltech.net/apps/yarn/), an audiobook player for Audiobookshelf, local files and LibriVox, is
 gaining a Reverb connection (coming soon): browse Discover, search and send a book to your server from your phone.
