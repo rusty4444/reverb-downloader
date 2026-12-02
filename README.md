@@ -172,6 +172,21 @@ With a TorBox API key in **Settings → TorBox**, Reverb hands torrents to TorBo
 (and cover) over HTTPS. Your server opens no torrent connections for those books. The rest is unchanged: collections
 are still split into books, converted and saved as `Author/Title/`.
 
+#### Setting it up
+
+1. Get your API key from [torbox.app/settings](https://torbox.app/settings), under **API key**. Any plan works,
+   including the free one, but the free plan's size and download limits are low.
+2. In Reverb, open **Settings → TorBox (optional)** and switch on **Download torrents through TorBox**.
+3. Paste the key into **API key** and press **Test connection**. It should say *Connected as* your TorBox email.
+4. Choose **When to use TorBox** (the default suits most people), then press **Save settings** at the bottom of the
+   page. Nothing changes until you save.
+5. Make sure at least one torrent catalogue is on under **Sources** (Knaben, LimeTorrents, AudioBook Bay or The Pirate
+   Bay), or paste a `magnet:?` link into Search.
+
+Queue a torrent as usual. While TorBox is working, the download shows lines such as *TorBox: downloading 42% ·
+3.1 MB/s* and then *TorBox: fetching file 3/24*. To stop using TorBox, switch it off and save. Your key stays saved
+until you replace it.
+
 **When to use TorBox** has three choices:
 
 | Choice | What happens |
@@ -189,6 +204,19 @@ are still split into books, converted and saved as `Author/Title/`.
 - TorBox's limits apply: 60 uncached torrents an hour per key, plus your plan's size, monthly and active-download
   limits. When the hourly limit is reached, Reverb waits and tries again. Other limits show as the download's error.
 - The key is stored on your server and is never sent back to the browser. File links from TorBox are not logged.
+
+#### If something goes wrong
+
+- **"TorBox did not accept that API key."** The key is wrong or was reset. Copy it again from TorBox's settings page.
+  Resetting the key in TorBox stops it working in Reverb too.
+- **No ⚡ badges.** The badges only appear on torrent results, only when TorBox has that torrent cached, and only with
+  **Mark search results that TorBox has cached** on. Check that TorBox is switched on and saved.
+- **A download fails with a TorBox message** (for example about plan size or monthly limits). That is TorBox's own
+  reason. Press **Retry** once the limit resets, or use a smaller torrent.
+- **TorBox: queued behind your account's active downloads.** Your plan's limit on active downloads has been reached.
+  It starts by itself when another TorBox download finishes.
+- **Downloads still use aria2 with TorBox on.** That is expected in the first two modes for torrents TorBox has not
+  cached. Choose **Every torrent** to send everything to TorBox.
 
 ### Updates
 
