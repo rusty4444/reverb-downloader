@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.5.4"
+APP_VERSION = "0.5.5"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -98,8 +98,18 @@ _ENCODE_SEM = threading.Semaphore(_ENCODE_WORKERS)
 # Download workspace, checkpoint state, ownership & cancellation
 # ---------------------------------------------------------------------------
 
+ACTIVE_DOWNLOAD_STATUSES = frozenset({"queued", "downloading", "converting"})
+
+
 class _DownloadCancelled(Exception):
     """Raised inside a worker when its download is explicitly deleted/cancelled."""
+
+
+class CancelDownloadError(Exception):
+    """Raised when a download cannot be cancelled (not found or not active)."""
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.status = status
 
 
 class _DownloadControl:
@@ -108,9 +118,12 @@ class _DownloadControl:
         self.cancel_event = threading.Event()
         self.done_event = threading.Event()
         self.deleted = False
+        self.cancelled = False
         self.delete_record = None
-        self._lock = threading.Lock()
+        self.cancel_record = None
+        self._lock = threading.RLock()
         self._procs = set()
+        self._closers = set()
 
     def add_proc(self, proc):
         with self._lock:
@@ -122,6 +135,24 @@ class _DownloadControl:
     def remove_proc(self, proc):
         with self._lock:
             self._procs.discard(proc)
+
+    def add_closer(self, closer):
+        with self._lock:
+            self._closers.add(closer)
+            cancelled = self.cancel_event.is_set()
+        if cancelled:
+            self._invoke_closer(closer)
+
+    def remove_closer(self, closer):
+        with self._lock:
+            self._closers.discard(closer)
+
+    @staticmethod
+    def _invoke_closer(closer):
+        try:
+            closer()
+        except Exception:
+            pass
 
     @staticmethod
     def _terminate_proc(proc):
@@ -139,18 +170,26 @@ class _DownloadControl:
         except Exception:
             pass
 
-    def cancel(self, deleted=False):
+    def cancel(self, deleted=False, cancelled=False):
         with self._lock:
             if deleted:
                 self.deleted = True
+            if cancelled:
+                self.cancelled = True
             self.cancel_event.set()
             procs = list(self._procs)
+            closers = list(self._closers)
+        for closer in closers:
+            self._invoke_closer(closer)
         for proc in procs:
             self._terminate_proc(proc)
 
     def force_kill_procs(self):
         with self._lock:
             procs = list(self._procs)
+            closers = list(self._closers)
+        for closer in closers:
+            self._invoke_closer(closer)
         for proc in procs:
             self._kill_proc(proc)
 
@@ -187,6 +226,41 @@ def _unregister_proc(proc):
     ctrl = _current_ctrl()
     if ctrl is not None:
         ctrl.remove_proc(proc)
+
+
+def _register_closer(closer):
+    ctrl = _current_ctrl()
+    if ctrl is not None:
+        ctrl.add_closer(closer)
+
+
+def _unregister_closer(closer):
+    ctrl = _current_ctrl()
+    if ctrl is not None:
+        ctrl.remove_closer(closer)
+
+
+def _close_http_response(resp):
+    """Force-unblock and close an open urllib/http.client response on cancellation."""
+    try:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+    except Exception:
+        pass
+    try:
+        resp.close()
+    except Exception:
+        pass
 
 
 def _dl_workspace(dl_id):
@@ -383,8 +457,8 @@ def _place_file_atomic(src, dest):
             _check_cancelled()
             if ctrl:
                 record = get_download(ctrl.dl_id)
-                if not record:
-                    raise _DownloadCancelled("Download deleted")
+                if not record or record.get("status") == "cancelled":
+                    raise _DownloadCancelled("Download cancelled")
                 entries = _placement_manifest(record)
                 previous = next((r for r in entries if r.get("path") == str(dest_p)), None)
                 existing = dest_p.lstat() if dest_p.exists() else None
@@ -410,6 +484,17 @@ def _place_file_atomic(src, dest):
         return dest_p
     except Exception:
         tmp.unlink(missing_ok=True)
+        try:
+            lib = library_dir().resolve()
+            for parent in (dest_p.parent, dest_p.parent.parent):
+                if parent == lib or lib not in parent.resolve().parents:
+                    break
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+        except Exception:
+            pass
         raise
 
 def _prepare_clean_dir(path):
@@ -500,7 +585,7 @@ def init_db():
                 "SELECT id FROM downloads WHERE status='queued' ORDER BY created_at ASC"
             ).fetchall()
         ]
-    keep_ids = {rid for rid, st in rows if st in ("queued", "downloading", "converting", "failed")}
+    keep_ids = {rid for rid, st in rows if st in ACTIVE_DOWNLOAD_STATUSES or st == "failed"}
     # Clean up transient ffmpeg chunk scratch folders left behind by restarts
     for p in TEMP_DIR.glob("chunks-*"):
         if p.is_dir():
@@ -698,9 +783,11 @@ def _install_support():
 
 
 def _active_downloads():
+    placeholders = ", ".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
     with sqlite3.connect(DB_PATH) as db:
         return db.execute(
-            "SELECT COUNT(*) FROM downloads WHERE status IN ('queued', 'downloading', 'converting')"
+            f"SELECT COUNT(*) FROM downloads WHERE status IN ({placeholders})",
+            tuple(sorted(ACTIVE_DOWNLOAD_STATUSES)),
         ).fetchone()[0]
 
 
@@ -1029,11 +1116,69 @@ def now_iso():
 
 
 def update_download(id, **fields):
+    ctrl = _current_ctrl()
+    if ctrl is not None and ctrl.dl_id == id:
+        with ctrl._lock:
+            if ctrl.cancel_event.is_set() or ctrl.deleted or ctrl.cancelled:
+                return
+            fields["updated_at"] = now_iso()
+            cols = ", ".join(f"{k}=?" for k in fields)
+            vals = list(fields.values())
+            with db_connect() as db:
+                db.execute(f"UPDATE downloads SET {cols} WHERE id=?", vals + [id])
+            return
     fields["updated_at"] = now_iso()
     cols = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values())
     with db_connect() as db:
         db.execute(f"UPDATE downloads SET {cols} WHERE id=?", vals + [id])
+
+
+def _complete_download(id, **fields):
+    """Atomically mark a download 'done' under the owner lock, serialized with cancel/delete."""
+    ctrl = _current_ctrl()
+    if ctrl is not None and ctrl.dl_id == id:
+        with ctrl._lock:
+            if ctrl.cancel_event.is_set() or ctrl.deleted or ctrl.cancelled:
+                raise _DownloadCancelled("Download cancelled")
+            row = get_download(id)
+            if not row or row.get("status") == "cancelled":
+                raise _DownloadCancelled("Download cancelled")
+            fields["status"] = "done"
+            update_download(id, **fields)
+        return
+    _check_cancelled(id)
+    fields["status"] = "done"
+    update_download(id, **fields)
+
+
+def _write_cancelled_row(id):
+    fields = {
+        "status": "cancelled",
+        "detail": "Cancelled",
+        "progress_pct": 0,
+        "path": "",
+        "size_bytes": 0,
+        "torbox_id": "",
+        "error": "",
+        "error_code": "",
+        "error_hint": "",
+        "error_diagnostic": "",
+        "error_retryable": 1,
+        "updated_at": now_iso(),
+    }
+    cols = ", ".join(f"{k}=?" for k in fields)
+    vals = list(fields.values())
+    with db_connect() as db:
+        db.execute(f"UPDATE downloads SET {cols} WHERE id=?", vals + [id])
+
+
+def _clear_cancelled_manifest(id):
+    with db_connect() as db:
+        db.execute(
+            "UPDATE downloads SET placed_files='[]' WHERE id=? AND status='cancelled'",
+            (id,),
+        )
 
 
 def create_download(record):
@@ -1095,15 +1240,17 @@ def delete_download(id):
             # before removing the queue row. The worker retains it for deferred cleanup.
             with ctrl._lock:
                 d = get_download(id)
-                ctrl.delete_record = d
+                frozen = ctrl.cancel_record if (ctrl.cancelled and ctrl.cancel_record) else d
+                ctrl.delete_record = frozen
                 ctrl.deleted = True
                 ctrl.cancel_event.set()
         else:
             d = get_download(id)
+            frozen = d
     if ctrl is not None:
         ctrl.cancel(deleted=True)
-    if d and str(d.get("torbox_id") or "").strip():
-        threading.Thread(target=torbox_forget, args=(d,), daemon=True).start()
+    if frozen and str(frozen.get("torbox_id") or "").strip():
+        threading.Thread(target=torbox_forget, args=(frozen,), daemon=True).start()
     with db_connect() as db:
         db.execute("DELETE FROM downloads WHERE id=?", (id,))
     if ctrl is not None:
@@ -1112,12 +1259,53 @@ def delete_download(id):
             ctrl.done_event.wait(2.0)
         # The worker owns cleanup while any reader/writer may still be alive.
         if ctrl.done_event.is_set():
-            _cleanup_placed_files(d)
+            _cleanup_placed_files(frozen)
             _cleanup_workspace(id)
     else:
-        _cleanup_placed_files(d)
+        _cleanup_placed_files(frozen)
         _cleanup_workspace(id)
     return True
+
+
+def cancel_download(id):
+    """Cancel an active download, stop its worker, and discard partials/promoted outputs."""
+    torbox_row = None
+    with _dl_lock:
+        ctrl = _dl_active.get(id)
+        if ctrl is not None:
+            # Serialize with promotion and final 'done' transition under the same owner lock
+            # Delete uses: cancel either wins completely or sees 'done' and returns 409.
+            with ctrl._lock:
+                d = get_download(id)
+                if not d:
+                    raise CancelDownloadError("Not found", 404)
+                if d.get("status") not in ACTIVE_DOWNLOAD_STATUSES:
+                    raise CancelDownloadError("Only a queued or running download can be cancelled", 409)
+                ctrl.cancel_record = d
+                ctrl.cancelled = True
+                ctrl.cancel_event.set()
+                _write_cancelled_row(id)
+                torbox_row = d
+        else:
+            d = get_download(id)
+            if not d:
+                raise CancelDownloadError("Not found", 404)
+            if d.get("status") not in ACTIVE_DOWNLOAD_STATUSES:
+                raise CancelDownloadError("Only a queued or running download can be cancelled", 409)
+            _write_cancelled_row(id)
+            torbox_row = d
+            _cleanup_placed_files(d)
+            _cleanup_workspace(id)
+            _clear_cancelled_manifest(id)
+    if ctrl is not None:
+        ctrl.cancel(cancelled=True)
+    if torbox_row and str(torbox_row.get("torbox_id") or "").strip():
+        threading.Thread(target=torbox_forget, args=(torbox_row,), daemon=True).start()
+    if ctrl is not None:
+        if not ctrl.done_event.wait(1.0):
+            ctrl.force_kill_procs()
+            ctrl.done_event.wait(2.0)
+    return {"cancelled": id, "status": "cancelled"}
 
 
 def _dl_format(d):
@@ -3565,6 +3753,16 @@ def _dcc_download_file(offer, dest_path, dl_id=None, label="Downloading", timeou
         offset = 0
     conn = socket.create_connection((ip, offer["port"]), timeout=timeout)
     conn.settimeout(60)
+    def _close_dcc(c=conn):
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            c.close()
+        except OSError:
+            pass
+    _register_closer(_close_dcc)
     received = offset
     last_emit = 0.0
     mode = "ab" if offset > 0 else "wb"
@@ -3573,7 +3771,12 @@ def _dcc_download_file(offer, dest_path, dl_id=None, label="Downloading", timeou
             while not size or received < size:
                 _check_cancelled(dl_id)
                 to_read = min(65536, size - received) if size else 65536
-                chunk = conn.recv(to_read)
+                try:
+                    chunk = conn.recv(to_read)
+                except OSError:
+                    _check_cancelled(dl_id)
+                    raise
+                _check_cancelled(dl_id)
                 if not chunk:
                     break
                 f.write(chunk)
@@ -3589,6 +3792,7 @@ def _dcc_download_file(offer, dest_path, dl_id=None, label="Downloading", timeou
                     detail = f"{label} {pct}%" if pct is not None else f"{label} {received // (1024*1024)} MB"
                     update_download(dl_id, progress_pct=pct, detail=detail)
     finally:
+        _unregister_closer(_close_dcc)
         conn.close()
     _check_cancelled(dl_id)
     if size and received < size:
@@ -3953,8 +4157,8 @@ def _download_irc(d):
                 out_path = book_output_path(d["author"], d["title"], "m4b")
                 _place_file_atomic(audio_files[0], out_path)
                 lib_size = Path(out_path).stat().st_size
-                update_download(d["id"], status="done", path=str(out_path),
-                                size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
+                _complete_download(d["id"], path=str(out_path),
+                                   size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
                 _cleanup_workspace(d["id"])
                 return
             if len(audio_files) > 1:
@@ -3979,9 +4183,9 @@ def _download_irc(d):
                     _place_file_atomic(src_p, dest)
                     total_bytes += Path(dest).stat().st_size
                 first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
-                update_download(d["id"], status="done", path=str(first_out),
-                                size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
-                                progress_pct=100, format=first_fmt)
+                _complete_download(d["id"], path=str(first_out),
+                                   size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
+                                   progress_pct=100, format=first_fmt)
                 _cleanup_workspace(d["id"])
                 return
             # Single audio file extracted from archive — handle via single-file path below
@@ -3994,8 +4198,8 @@ def _download_irc(d):
         out_path = book_output_path(d["author"], d["title"], "m4b")
         _place_file_atomic(dl_path, out_path)
         lib_size = Path(out_path).stat().st_size
-        update_download(d["id"], status="done", path=str(out_path),
-                        size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
+        _complete_download(d["id"], path=str(out_path),
+                           size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
         _cleanup_workspace(d["id"])
         return
 
@@ -4024,16 +4228,16 @@ def _download_irc(d):
             _place_file_atomic(tmp_m4b, out_path)
             lib_size = Path(out_path).stat().st_size
             done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
-            update_download(d["id"], status="done", path=str(out_path),
-                            size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
+            _complete_download(d["id"], path=str(out_path),
+                               size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
             _cleanup_workspace(d["id"])
             return
         out_path = book_output_path(d["author"], d["title"], "mp3")
         _place_file_atomic(dl_path, out_path)
         lib_size = Path(out_path).stat().st_size
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_chapters else "Done"
-        update_download(d["id"], status="done", path=str(out_path),
-                        size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
+        _complete_download(d["id"], path=str(out_path),
+                           size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
         _cleanup_workspace(d["id"])
         return
 
@@ -4044,8 +4248,8 @@ def _download_irc(d):
     out_path = book_output_path(d["author"], d["title"], out_ext)
     _place_file_atomic(dl_path, out_path)
     lib_size = Path(out_path).stat().st_size
-    update_download(d["id"], status="done", path=str(out_path),
-                    size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
+    _complete_download(d["id"], path=str(out_path),
+                       size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
     _cleanup_workspace(d["id"])
 
 
@@ -6195,10 +6399,10 @@ def _download_torrent_inner(d, ctx):
             _check_cancelled(d["id"])
             _place_file_atomic(src_p, dest)
             total_size += Path(dest).stat().st_size
-        update_download(d["id"], status="done", path=first_path,
-                        size_bytes=total_size,
-                        detail=f"Done ({len(groups)} books · {sum(len(f) for _, f in groups)} files)",
-                        progress_pct=100, format=first_fmt)
+        _complete_download(d["id"], path=first_path,
+                           size_bytes=total_size,
+                           detail=f"Done ({len(groups)} books · {sum(len(f) for _, f in groups)} files)",
+                           progress_pct=100, format=first_fmt)
         _cleanup_workspace(d["id"])
         return
 
@@ -6225,9 +6429,9 @@ def _download_torrent_inner(d, ctx):
             _place_file_atomic(src_p, dest)
             total_bytes += Path(dest).stat().st_size
         first_fmt = first_out.suffix.lstrip(".").lower() if first_out else "mp3"
-        update_download(d["id"], status="done", path=str(first_out),
-                        size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
-                        progress_pct=100, format=first_fmt)
+        _complete_download(d["id"], path=str(first_out),
+                           size_bytes=total_bytes, detail=f"Done ({len(audio_files)} files)",
+                           progress_pct=100, format=first_fmt)
         _cleanup_workspace(d["id"])
         return
 
@@ -6239,8 +6443,8 @@ def _download_torrent_inner(d, ctx):
         out_path = book_output_path(d["author"], d["title"], "m4b")
         _place_file_atomic(single, out_path)
         lib_size = Path(out_path).stat().st_size
-        update_download(d["id"], status="done", path=str(out_path),
-                        size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
+        _complete_download(d["id"], path=str(out_path),
+                           size_bytes=lib_size, detail="Done", progress_pct=100, format="m4b")
         _cleanup_workspace(d["id"])
         return
 
@@ -6266,16 +6470,16 @@ def _download_torrent_inner(d, ctx):
             _place_file_atomic(tmp_m4b, out_path)
             lib_size = Path(out_path).stat().st_size
             done_detail = f"Done ({len(chapters) + 1} chapters)" if chapters else "Done"
-            update_download(d["id"], status="done", path=str(out_path),
-                            size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
+            _complete_download(d["id"], path=str(out_path),
+                               size_bytes=lib_size, detail=done_detail, progress_pct=100, format="m4b")
             _cleanup_workspace(d["id"])
             return
         out_path = book_output_path(d["author"], d["title"], "mp3")
         _place_file_atomic(single, out_path)
         lib_size = Path(out_path).stat().st_size
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_chapters else "Done"
-        update_download(d["id"], status="done", path=str(out_path),
-                        size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
+        _complete_download(d["id"], path=str(out_path),
+                           size_bytes=lib_size, detail=done_detail, progress_pct=100, format="mp3")
         _cleanup_workspace(d["id"])
         return
 
@@ -6284,8 +6488,8 @@ def _download_torrent_inner(d, ctx):
     out_path = book_output_path(d["author"], d["title"], out_ext)
     _place_file_atomic(single, out_path)
     lib_size = Path(out_path).stat().st_size
-    update_download(d["id"], status="done", path=str(out_path),
-                    size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
+    _complete_download(d["id"], path=str(out_path),
+                       size_bytes=lib_size, detail="Done", progress_pct=100, format=out_ext)
     _cleanup_workspace(d["id"])
 
 
@@ -6297,12 +6501,14 @@ engine_state = {"busy": False, "current": None, "last_error": ""}
 engine_lock = threading.Lock()
 
 
-def enqueue_download(id, detail=None):
+def enqueue_download(id, detail=None, allow_cancelled=False):
     with _dl_lock:
         if id in _dl_active:
             return False
         d = get_download(id)
         if not d or d.get("status") == "done":
+            return False
+        if d.get("status") == "cancelled" and not allow_cancelled:
             return False
         ctrl = _DownloadControl(id)
         _dl_active[id] = ctrl
@@ -6317,12 +6523,14 @@ def enqueue_download(id, detail=None):
 def resume_pending_downloads():
     """Automatically enqueue rows that were queued/downloading/converting before restart.
 
-    Historically failed rows are intentionally left failed until the user clicks Retry.
+    Historically failed and cancelled rows are intentionally skipped until the user clicks Retry.
     """
+    placeholders = ", ".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
     with db_connect() as db:
         rows = db.execute(
-            "SELECT id, status FROM downloads WHERE status IN ('queued', 'downloading', 'converting') "
-            "ORDER BY created_at ASC"
+            f"SELECT id, status FROM downloads WHERE status IN ({placeholders}) "
+            "ORDER BY created_at ASC",
+            tuple(sorted(ACTIVE_DOWNLOAD_STATUSES)),
         ).fetchall()
     resumed = []
     for rid, _st in rows:
@@ -6337,7 +6545,7 @@ def process_download(id, _ctrl=None):
             if id in _dl_active:
                 return
             d_chk = get_download(id)
-            if not d_chk or d_chk.get("status") == "done":
+            if not d_chk or d_chk.get("status") in ("done", "cancelled"):
                 return
             _ctrl = _DownloadControl(id)
             _dl_active[id] = _ctrl
@@ -6345,7 +6553,7 @@ def process_download(id, _ctrl=None):
     try:
         _check_cancelled(id)
         d = get_download(id)
-        if not d:
+        if not d or d.get("status") == "cancelled":
             return
         start_detail = "Resuming" if _has_resume_state(id) else "Starting"
         update_download(id, status="downloading", error="", detail=start_detail)
@@ -6371,14 +6579,14 @@ def process_download(id, _ctrl=None):
             raise RuntimeError("Unknown source: %s" % d["source"])
         _check_cancelled(id)
         cur = get_download(id)
-        if not cur:
+        if not cur or cur.get("status") == "cancelled":
             return
         if cur.get("status") != "done":
-            update_download(id, status="done", detail="Done", progress_pct=100)
+            _complete_download(id, detail="Done", progress_pct=100)
             cur = get_download(id)
         if cur and cur.get("status") == "done":
             _cleanup_workspace(id)
-        if cur and cur.get("path") and cur.get("format") in ("m4b", "mp3", "m4a"):
+        if cur and cur.get("status") == "done" and cur.get("path") and cur.get("format") in ("m4b", "mp3", "m4a"):
             threading.Thread(
                 target=_abs_scan_and_match,
                 args=(cur["path"], cur.get("title", ""), cur.get("author", ""), id),
@@ -6387,14 +6595,18 @@ def process_download(id, _ctrl=None):
     except _DownloadCancelled:
         pass
     except Exception as e:
-        if not _ctrl.deleted and get_download(id) is not None:
+        if not _ctrl.deleted and not _ctrl.cancelled and not _ctrl.cancel_event.is_set() and get_download(id) is not None:
             update_download(id, **_download_failure_fields(e, get_download(id) or {}))
     finally:
         _ctrl.force_kill_procs()
         _dl_tls.ctrl = None
         if _ctrl.deleted or get_download(id) is None:
-            _cleanup_placed_files(_ctrl.delete_record)
+            _cleanup_placed_files(_ctrl.delete_record or _ctrl.cancel_record)
             _cleanup_workspace(id)
+        elif _ctrl.cancelled:
+            _cleanup_placed_files(_ctrl.cancel_record)
+            _cleanup_workspace(id)
+            _clear_cancelled_manifest(id)
         with _dl_lock:
             if _dl_active.get(id) is _ctrl:
                 del _dl_active[id]
@@ -6678,136 +6890,147 @@ def _http_download_resumable(url, dest, dl_id=None, label="", resource_key=None,
                 pass
             raise RuntimeError("Download failed (HTTP %s)" % code)
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            _check_cancelled(dl_id)
             raise RuntimeError("Download failed: %s" % _safe_err_text(getattr(e, "reason", e)))
 
-        with resp as r:
-            status = getattr(r, "status", 200)
-            resp_etag = (r.headers.get("ETag") or "").strip()
-            resp_lm = (r.headers.get("Last-Modified") or "").strip()
-            cl_raw = (r.headers.get("Content-Length") or "").strip()
-            content_length = int(cl_raw) if cl_raw.isdigit() else None
+        _close_resp = lambda r=resp: _close_http_response(r)
+        _register_closer(_close_resp)
+        try:
+            with resp as r:
+                _check_cancelled(dl_id)
+                status = getattr(r, "status", 200)
+                resp_etag = (r.headers.get("ETag") or "").strip()
+                resp_lm = (r.headers.get("Last-Modified") or "").strip()
+                cl_raw = (r.headers.get("Content-Length") or "").strip()
+                content_length = int(cl_raw) if cl_raw.isdigit() else None
 
-            if status == 206:
-                kind, cr_start, cr_end, cr_total = _parse_content_range(r.headers.get("Content-Range", ""))
-                if kind != "range" or cr_end < cr_start or (cr_total is not None and cr_end >= cr_total):
-                    raise RuntimeError("Invalid HTTP 206 Content-Range header")
-                expected_body = cr_end - cr_start + 1
-                if content_length is not None and content_length != expected_body:
-                    raise RuntimeError(
-                        "Invalid HTTP 206 Content-Length (%d != %d)" % (content_length, expected_body)
-                    )
-                if cr_start != offset:
-                    raise RuntimeError(
-                        "Invalid HTTP 206 Content-Range offset (expected %d, got %d)" % (offset, cr_start)
-                    )
-                if offset > 0:
-                    saved_etag = (meta.get("etag") or "").strip()
-                    saved_lm = (meta.get("last_modified") or "").strip()
-                    saved_total = meta.get("total_size")
-                    changed = False
-                    if saved_etag and resp_etag and resp_etag != saved_etag:
-                        changed = True
-                    if saved_lm and resp_lm and resp_lm != saved_lm:
-                        changed = True
-                    if saved_total is not None and cr_total is not None and cr_total != int(saved_total):
-                        changed = True
-                    if exp_size is not None and cr_total is not None and cr_total != exp_size:
-                        changed = True
-                    if changed:
-                        if restarts < max_restarts:
-                            part_path.unlink(missing_ok=True)
-                            meta = {}
-                            _write_json_atomic(meta_path, meta)
-                            offset = 0
-                            restarts += 1
+                if status == 206:
+                    kind, cr_start, cr_end, cr_total = _parse_content_range(r.headers.get("Content-Range", ""))
+                    if kind != "range" or cr_end < cr_start or (cr_total is not None and cr_end >= cr_total):
+                        raise RuntimeError("Invalid HTTP 206 Content-Range header")
+                    expected_body = cr_end - cr_start + 1
+                    if content_length is not None and content_length != expected_body:
+                        raise RuntimeError(
+                            "Invalid HTTP 206 Content-Length (%d != %d)" % (content_length, expected_body)
+                        )
+                    if cr_start != offset:
+                        raise RuntimeError(
+                            "Invalid HTTP 206 Content-Range offset (expected %d, got %d)" % (offset, cr_start)
+                        )
+                    if offset > 0:
+                        saved_etag = (meta.get("etag") or "").strip()
+                        saved_lm = (meta.get("last_modified") or "").strip()
+                        saved_total = meta.get("total_size")
+                        changed = False
+                        if saved_etag and resp_etag and resp_etag != saved_etag:
+                            changed = True
+                        if saved_lm and resp_lm and resp_lm != saved_lm:
+                            changed = True
+                        if saved_total is not None and cr_total is not None and cr_total != int(saved_total):
+                            changed = True
+                        if exp_size is not None and cr_total is not None and cr_total != exp_size:
+                            changed = True
+                        if changed:
+                            if restarts < max_restarts:
+                                part_path.unlink(missing_ok=True)
+                                meta = {}
+                                _write_json_atomic(meta_path, meta)
+                                offset = 0
+                                restarts += 1
+                                continue
+                            raise RuntimeError("Remote resource changed during resume")
+                    elif exp_size is not None and cr_total is not None and cr_total != exp_size:
+                        raise RuntimeError("Unexpected file size (expected %d, got %d)" % (exp_size, cr_total))
+
+                    total_known = cr_total if cr_total is not None else (meta.get("total_size") or exp_size)
+                    meta = {
+                        "resource_key": res_key,
+                        "etag": resp_etag or meta.get("etag", ""),
+                        "last_modified": resp_lm or meta.get("last_modified", ""),
+                        "total_size": total_known,
+                        "completed": False,
+                        "size": offset,
+                    }
+                    _write_json_atomic(meta_path, meta)
+
+                    mode = "ab" if offset > 0 else "wb"
+                    bytes_read = 0
+                    try:
+                        with open(part_path, mode) as f:
+                            while True:
+                                _check_cancelled(dl_id)
+                                chunk = r.read(1024 * 64)
+                                _check_cancelled(dl_id)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                bytes_read += len(chunk)
+                                _emit_progress(offset + bytes_read, total_known)
+                    except _DownloadCancelled:
+                        raise
+                    except (http.client.HTTPException, OSError, ValueError) as e:
+                        _check_cancelled(dl_id)
+                        raise RuntimeError("Download interrupted: %s" % _safe_err_text(e))
+
+                    if bytes_read != expected_body:
+                        raise RuntimeError("Truncated HTTP 206 response (%d/%d bytes)" % (bytes_read, expected_body))
+                    offset += bytes_read
+                    final_total = cr_total if cr_total is not None else exp_size
+                    if final_total is not None:
+                        if offset < final_total:
+                            windows += 1
+                            if windows > max_windows or bytes_read == 0:
+                                raise RuntimeError("HTTP 206 transfer stalled")
                             continue
-                        raise RuntimeError("Remote resource changed during resume")
-                elif exp_size is not None and cr_total is not None and cr_total != exp_size:
-                    raise RuntimeError("Unexpected file size (expected %d, got %d)" % (exp_size, cr_total))
+                        if offset > final_total:
+                            raise RuntimeError("HTTP transfer exceeded expected size (%d/%d)" % (offset, final_total))
+                    break
 
-                total_known = cr_total if cr_total is not None else (meta.get("total_size") or exp_size)
-                meta = {
-                    "resource_key": res_key,
-                    "etag": resp_etag or meta.get("etag", ""),
-                    "last_modified": resp_lm or meta.get("last_modified", ""),
-                    "total_size": total_known,
-                    "completed": False,
-                    "size": offset,
-                }
-                _write_json_atomic(meta_path, meta)
+                elif status == 200:
+                    if exp_size is not None and content_length is not None and content_length != exp_size:
+                        raise RuntimeError("Unexpected file size (expected %d, got %d)" % (exp_size, content_length))
+                    # Safe replace: never append to stale partial bytes on a 200 response.
+                    offset = 0
+                    total_known = content_length if content_length is not None else exp_size
+                    meta = {
+                        "resource_key": res_key,
+                        "etag": resp_etag,
+                        "last_modified": resp_lm,
+                        "total_size": total_known,
+                        "completed": False,
+                        "size": 0,
+                    }
+                    _write_json_atomic(meta_path, meta)
 
-                mode = "ab" if offset > 0 else "wb"
-                bytes_read = 0
-                try:
-                    with open(part_path, mode) as f:
-                        while True:
-                            _check_cancelled(dl_id)
-                            chunk = r.read(1024 * 512)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            bytes_read += len(chunk)
-                            _emit_progress(offset + bytes_read, total_known)
-                except _DownloadCancelled:
-                    raise
-                except (http.client.HTTPException, OSError) as e:
-                    raise RuntimeError("Download interrupted: %s" % _safe_err_text(e))
+                    bytes_read = 0
+                    try:
+                        with open(part_path, "wb") as f:
+                            while True:
+                                _check_cancelled(dl_id)
+                                chunk = r.read(1024 * 64)
+                                _check_cancelled(dl_id)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                bytes_read += len(chunk)
+                                _emit_progress(bytes_read, total_known)
+                    except _DownloadCancelled:
+                        raise
+                    except (http.client.HTTPException, OSError, ValueError) as e:
+                        _check_cancelled(dl_id)
+                        raise RuntimeError("Download interrupted: %s" % _safe_err_text(e))
 
-                if bytes_read != expected_body:
-                    raise RuntimeError("Truncated HTTP 206 response (%d/%d bytes)" % (bytes_read, expected_body))
-                offset += bytes_read
-                final_total = cr_total if cr_total is not None else exp_size
-                if final_total is not None:
-                    if offset < final_total:
-                        windows += 1
-                        if windows > max_windows or bytes_read == 0:
-                            raise RuntimeError("HTTP 206 transfer stalled")
-                        continue
-                    if offset > final_total:
-                        raise RuntimeError("HTTP transfer exceeded expected size (%d/%d)" % (offset, final_total))
-                break
+                    if content_length is not None and bytes_read != content_length:
+                        raise RuntimeError("Truncated HTTP response (%d/%d bytes)" % (bytes_read, content_length))
+                    if exp_size is not None and bytes_read != exp_size:
+                        raise RuntimeError("Incomplete HTTP response (%d/%d bytes)" % (bytes_read, exp_size))
+                    offset = bytes_read
+                    break
 
-            elif status == 200:
-                if exp_size is not None and content_length is not None and content_length != exp_size:
-                    raise RuntimeError("Unexpected file size (expected %d, got %d)" % (exp_size, content_length))
-                # Safe replace: never append to stale partial bytes on a 200 response.
-                offset = 0
-                total_known = content_length if content_length is not None else exp_size
-                meta = {
-                    "resource_key": res_key,
-                    "etag": resp_etag,
-                    "last_modified": resp_lm,
-                    "total_size": total_known,
-                    "completed": False,
-                    "size": 0,
-                }
-                _write_json_atomic(meta_path, meta)
-
-                bytes_read = 0
-                try:
-                    with open(part_path, "wb") as f:
-                        while True:
-                            _check_cancelled(dl_id)
-                            chunk = r.read(1024 * 512)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            bytes_read += len(chunk)
-                            _emit_progress(bytes_read, total_known)
-                except _DownloadCancelled:
-                    raise
-                except (http.client.HTTPException, OSError) as e:
-                    raise RuntimeError("Download interrupted: %s" % _safe_err_text(e))
-
-                if content_length is not None and bytes_read != content_length:
-                    raise RuntimeError("Truncated HTTP response (%d/%d bytes)" % (bytes_read, content_length))
-                if exp_size is not None and bytes_read != exp_size:
-                    raise RuntimeError("Incomplete HTTP response (%d/%d bytes)" % (bytes_read, exp_size))
-                offset = bytes_read
-                break
-
-            else:
-                raise RuntimeError("Download failed (HTTP %s)" % status)
+                else:
+                    raise RuntimeError("Download failed (HTTP %s)" % status)
+        finally:
+            _unregister_closer(_close_resp)
 
     _check_cancelled(dl_id)
     os.replace(str(part_path), str(dest_p))
@@ -6899,9 +7122,11 @@ def _fmt_eta(sec):
 
 def _run_ffmpeg_with_progress(cmd, total_sec=None, on_progress=None, timeout=1800):
     """Run an ffmpeg command with `-progress pipe:1 -nostats` and stream live progress."""
+    _check_cancelled()
     full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats"] + list(cmd[1:])
     proc = subprocess.Popen(
         full_cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -7059,6 +7284,8 @@ def _detect_chapters(path, total_sec=None, on_progress=None):
             (float(end), float(dur))
             for end, dur in re.findall(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", stderr)
         ]
+    except _DownloadCancelled:
+        raise
     except Exception:
         return []
     coarse = _filter_silence_boundaries(pairs, min_gap=4.0, min_chapter_sec=60.0, total_sec=total_sec)
@@ -7132,12 +7359,14 @@ def _encode_chunks_parallel(src_audio, total_sec, target_kbps, chunk_dir, on_pro
     src_ext = Path(src_audio).suffix.lower() or ".mp3"
     seg_pattern = str(chunk_dir / f"seg_%03d{src_ext}")
 
+    _check_cancelled()
     split = subprocess.run(
         ["ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", str(src_audio),
          "-vn", "-f", "segment", "-segment_time", str(seg_time),
          "-c", "copy", "-reset_timestamps", "1", seg_pattern],
         capture_output=True, text=True, timeout=600,
     )
+    _check_cancelled()
     seg_files = sorted(chunk_dir.glob(f"seg_*{src_ext}"))
     if split.returncode != 0 or len(seg_files) < 2:
         return None
@@ -7226,6 +7455,8 @@ def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapt
         try:
             cover_tmp = scratch_root / f"{uuid.uuid4().hex}.jpg"
             _stream_to_tmp(cover_url, cover_tmp)
+        except _DownloadCancelled:
+            raise
         except Exception:
             cover_tmp = None
 
@@ -7285,6 +7516,7 @@ def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapt
                 title, author, narrator, cover_tmp, chapters_tmp, out_path,
             )
             with _ENCODE_SEM:
+                _check_cancelled()
                 rc, stderr = _run_ffmpeg_with_progress(cmd, total_sec=total_sec, on_progress=on_progress, timeout=7200)
 
         if rc != 0 or not Path(out_path).exists():
@@ -7306,24 +7538,37 @@ def _convert_to_m4b(src_mp3, title, author, narrator, cover_url, out_path, chapt
 
 
 def _stream_to_tmp(url, dest):
+    _check_cancelled()
     req = urllib.request.Request(url, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        with open(dest, "wb") as f:
-            while True:
-                chunk = r.read(64 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
+    resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+    _close_resp = lambda r=resp: _close_http_response(r)
+    _register_closer(_close_resp)
+    try:
+        with resp as r:
+            with open(dest, "wb") as f:
+                while True:
+                    _check_cancelled()
+                    chunk = r.read(64 * 1024)
+                    _check_cancelled()
+                    if not chunk:
+                        break
+                    f.write(chunk)
+    except _DownloadCancelled:
+        raise
+    except Exception:
+        _check_cancelled()
+        raise
+    finally:
+        _unregister_closer(_close_resp)
     return dest
 
 
 def book_output_path(author, title, ext):
-    """Return <library>/<Author>/<Title>/<Title>.<ext>, creating folders as needed."""
+    """Return <library>/<Author>/<Title>/<Title>.<ext>. Folders are created on placement."""
     lib = library_dir()
     author_dir = sanitize_filename(author or "Unknown Author")
     title_dir = sanitize_filename(title or "audiobook")
     book_dir = lib / author_dir / title_dir
-    book_dir.mkdir(parents=True, exist_ok=True)
     return book_dir / f"{title_dir}.{ext}"
 
 
@@ -7588,8 +7833,8 @@ def _download_fullaudiobooks(d):
         out_fmt = "mp3"
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_embedded_chapters else "Done"
     lib_size = Path(out_path).stat().st_size
-    update_download(d["id"], status="done", path=str(out_path),
-                    size_bytes=lib_size, detail=done_detail, progress_pct=100, format=out_fmt)
+    _complete_download(d["id"], path=str(out_path),
+                       size_bytes=lib_size, detail=done_detail, progress_pct=100, format=out_fmt)
     _cleanup_workspace(d["id"])
 
 
@@ -7738,9 +7983,9 @@ def _download_chapters(d, src, transform=None):
             total_bytes += dest.stat().st_size
             if first_out is None:
                 first_out = dest
-        update_download(d["id"], status="done", path=str(first_out),
-                        size_bytes=total_bytes, detail=f"Done ({len(chapter_paths)} chapters)",
-                        progress_pct=100, format="mp3")
+        _complete_download(d["id"], path=str(first_out),
+                           size_bytes=total_bytes, detail=f"Done ({len(chapter_paths)} chapters)",
+                           progress_pct=100, format="mp3")
         _cleanup_workspace(d["id"])
         return
 
@@ -7782,8 +8027,8 @@ def _download_chapters(d, src, transform=None):
         done_detail = f"Done ({len(embedded) + 1} chapters)" if has_embedded else "Done"
 
     lib_size = Path(out_path).stat().st_size
-    update_download(d["id"], status="done", path=str(out_path),
-                    size_bytes=lib_size, detail=done_detail, progress_pct=100, format=out_fmt)
+    _complete_download(d["id"], path=str(out_path),
+                       size_bytes=lib_size, detail=done_detail, progress_pct=100, format=out_fmt)
     _cleanup_workspace(d["id"])
 
 
@@ -8432,7 +8677,7 @@ def server_info(key_meta=None):
         "audiobookshelf": bool(abs_cfg.get("enabled") and abs_cfg.get("url") and abs_cfg.get("apiKey")),
         "torbox": bool((s.get("torbox") or {}).get("enabled") and (s.get("torbox") or {}).get("apiKey")),
         "key_name": (key_meta or {}).get("name", ""),
-        "capabilities": {"progressive_search": True},
+        "capabilities": {"progressive_search": True, "cancel_download": True},
     }
 
 
@@ -9017,6 +9262,7 @@ HTML = """<!DOCTYPE html>
   .badge.converting { background: rgba(96,165,250,0.18); color: var(--blue); }
   .badge.done { background: rgba(52,211,153,0.18); color: var(--green); }
   .badge.failed { background: rgba(248,113,113,0.18); color: var(--red); }
+  .badge.cancelled { background: #3f3f46; color: #a1a1aa; }
   .bar { height: 6px; background: var(--surface-2); border-radius: 4px; overflow: hidden; margin-top: 8px; }
   .bar > div { height: 100%; background: linear-gradient(90deg, var(--amber), var(--amber-light)); transition: width 0.4s; }
   .bar.converting > div { background: linear-gradient(90deg, #3b82f6, var(--blue)); }
@@ -9962,13 +10208,16 @@ function renderDownloadsList() {
   if (!items.length) { el.innerHTML = `<div class="empty"><img src="/logo.svg" alt=""><h2>No downloads yet</h2><p class="muted">Search a book and download it.</p></div>`; return; }
   el.innerHTML = items.map(d => {
     const ago = d.created_at ? new Date(d.created_at.replace(' ','T')).toLocaleString() : '';
-    const bar = d.progress_pct != null && d.status !== 'done' ? `<div class="bar ${d.status === 'converting' ? 'converting' : ''}"><div style="width:${d.progress_pct}%"></div></div>` : '';
+    const isActive = ['queued', 'downloading', 'converting'].includes(d.status);
+    const isCancelled = d.status === 'cancelled';
+    const statusLabel = isCancelled ? 'Cancelled' : d.status;
+    const bar = d.progress_pct != null && d.status !== 'done' && !isCancelled ? `<div class="bar ${d.status === 'converting' ? 'converting' : ''}"><div style="width:${d.progress_pct}%"></div></div>` : '';
     return `<div class="dl-row">
       ${d.cover_url ? `<img src="${escapeHtml(coverSrc(d.cover_url))}" alt="">` : `<div style="width:44px;height:60px;background:var(--surface-2);border-radius:5px;flex-shrink:0"></div>`}
       <div style="min-width:0">
         <div class="t">${escapeHtml(d.title)}</div>
         <div class="a">${escapeHtml(d.author)}${d.narrator ? ' · ' + escapeHtml(d.narrator) : ''}</div>
-        <div class="a">${ago}${d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : ''}${d.detail && d.detail !== 'Done' ? ' · ' + escapeHtml(d.detail) : ''}</div>
+        <div class="a">${ago}${d.size_bytes ? ' · ' + fmtBytes(d.size_bytes) : ''}${d.detail && d.detail !== 'Done' && d.detail !== 'Cancelled' ? ' · ' + escapeHtml(d.detail) : ''}</div>
         ${bar}
         ${d.error ? `<div class="a" style="color:var(--red)">${escapeHtml(d.error)}</div>` : ''}
         ${d.status === 'failed' && d.error_hint ? `<div class="a">${escapeHtml(d.error_hint)}</div>` : ''}
@@ -9976,14 +10225,42 @@ function renderDownloadsList() {
         ${d.status === 'done' && d.path ? (d.format === 'm4b' || d.format === 'mp3' ? `<audio controls style="margin-top:8px;height:34px" src="/api/downloads/${escapeHtml(d.id)}/play" preload="none"></audio>` : `<a class="btn secondary" style="margin-top:8px;padding:6px 12px;font-size:0.8rem;display:inline-block" href="/api/downloads/${escapeHtml(d.id)}/play" target="_blank">Open file</a>`) : ''}
       </div>
       <div class="right">
-        <span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span>
-        ${!['done', 'queued', 'downloading', 'converting'].includes(d.status) ? `<div style="margin-top:6px"><button class="btn secondary" data-retry="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Retry</button></div>` : ''}
-        <div style="margin-top:6px"><button class="btn ghost" data-del="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Delete</button></div>
+        <span class="badge ${escapeHtml(d.status)}">${escapeHtml(statusLabel)}</span>
+        ${isActive ? `<div style="margin-top:6px"><button class="btn secondary" data-cancel="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Cancel</button></div>` : ''}
+        ${!isActive && d.status !== 'done' ? `<div style="margin-top:6px"><button class="btn secondary" data-retry="${escapeHtml(d.id)}" style="padding:5px 10px;font-size:0.75rem">Retry</button></div>` : ''}
+        <div style="margin-top:6px"><button class="btn ghost" data-del="${escapeHtml(d.id)}" data-del-mode="${isCancelled ? 'remove' : 'delete'}" style="padding:5px 10px;font-size:0.75rem">${isCancelled ? 'Remove' : 'Delete'}</button></div>
       </div>
     </div>`;
   }).join('');
-  $$('[data-retry]').forEach(b => b.onclick = async () => { try { await api(`/api/downloads/${b.dataset.retry}/retry`, {method:'POST'}); toast('Queued'); } catch (e) { toast('Failed: ' + e.message); } });
-  $$('[data-del]').forEach(b => b.onclick = async () => { if (!confirm('Delete this download (and its file)?')) return; try { await api(`/api/downloads/${b.dataset.del}`, {method:'DELETE'}); state.downloads = state.downloads.filter(d => d.id !== b.dataset.del); renderDownloadsList(); } catch (e) { toast('Failed: ' + e.message); } });
+  $$('[data-cancel]').forEach(b => b.onclick = async () => {
+    if (!confirm('Cancel this download? Partial files are discarded.')) return;
+    b.disabled = true;
+    try {
+      await api(`/api/downloads/${b.dataset.cancel}/cancel`, {method:'POST'});
+      toast('Cancelled');
+      const j = await api('/api/downloads');
+      state.downloads = j.downloads || [];
+      renderDownloadsList();
+    } catch (e) {
+      b.disabled = false;
+      toast('Failed: ' + e.message);
+      try { const j = await api('/api/downloads'); state.downloads = j.downloads || []; renderDownloadsList(); } catch (_) {}
+    }
+  });
+  $$('[data-retry]').forEach(b => b.onclick = async () => {
+    try {
+      await api(`/api/downloads/${b.dataset.retry}/retry`, {method:'POST'});
+      toast('Queued');
+      const j = await api('/api/downloads');
+      state.downloads = j.downloads || [];
+      renderDownloadsList();
+    } catch (e) { toast('Failed: ' + e.message); }
+  });
+  $$('[data-del]').forEach(b => b.onclick = async () => {
+    const promptMsg = b.dataset.delMode === 'remove' ? 'Remove this cancelled download from the queue?' : 'Delete this download (and its file)?';
+    if (!confirm(promptMsg)) return;
+    try { await api(`/api/downloads/${b.dataset.del}`, {method:'DELETE'}); state.downloads = state.downloads.filter(d => d.id !== b.dataset.del); renderDownloadsList(); } catch (e) { toast('Failed: ' + e.message); }
+  });
 }
 
 // poll downloads while the downloads page is open (without re-rendering the page)
@@ -10869,6 +11146,12 @@ class Handler(BaseHTTPRequestHandler):
             id = create_download(body)
             enqueue_download(id)
             return self._send_json({"id": id, "status": "queued"})
+        m = re.match(r"^/api/downloads/([a-z0-9]{6,32})/cancel$", route)
+        if m:
+            try:
+                return self._send_json(cancel_download(m.group(1)))
+            except CancelDownloadError as e:
+                return self._send_json({"error": str(e)}, e.status)
         m = re.match(r"^/api/downloads/([a-z0-9]{6,32})/retry$", route)
         if m:
             d = get_download(m.group(1))
@@ -10876,7 +11159,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Not found"}, 404)
             if d.get("status") == "done":
                 return self._send_json({"error": "Download is already complete"}, 409)
-            started = enqueue_download(d["id"])
+            started = enqueue_download(d["id"], allow_cancelled=True)
             cur = get_download(d["id"]) or d
             return self._send_json({"id": d["id"], "status": cur.get("status", "queued"), "already_active": not started})
         if route == "/api/settings":

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.5
+
+### New
+- **Cancel a download in progress.** Active queue rows (`queued`, torrent waiting lane, `downloading`, and `converting`) now have a **Cancel** action in the web UI and via `POST /api/downloads/<id>/cancel` (and `/api/client/downloads/<id>/cancel` for app keys). Advertised via `capabilities.cancel_download: true` on `/api/info` and `/api/client/info`.
+- **Clean discard and easy Retry.** Cancelling stops the active worker (HTTP transfers, aria2, ffmpeg encoders, and TorBox jobs), removes the partial download workspace and any outputs already promoted during that run (restoring pre-existing files if overwritten), and keeps the row in the queue as **Cancelled** with **Retry** (starts fresh) and **Remove** actions. Boot recovery skips cancelled rows.
+
 ## 0.5.4
 
 ### New

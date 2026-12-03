@@ -19,7 +19,7 @@ converts it to a chaptered M4B and files it as `Author/Title/` in the folder you
 
 - **Discover.** Popular, trending and new books and genre shelves from the catalogues you have switched on, backed by a durable daily cache that prewarms on startup and refreshes automatically in the background without slow page loads.
 - **Progressive search** across every enabled catalogue at once — faster catalogues appear immediately while slower ones finish, with size, running time and (for torrents) seeders and leechers.
-- **Download queue** with live progress, resumable transfers, automatic restart recovery, manual Retry, and a built-in torrent client (aria2) that never seeds.
+- **Download queue** with live progress, resumable transfers, automatic restart recovery, **Cancel** for active jobs, manual **Retry**, and a built-in torrent client (aria2) that never seeds.
 - **TorBox** (optional). Send torrents through your [TorBox](https://torbox.app/) account instead of the built-in client, and see which search results TorBox already has cached.
 - **Converts to M4B** with chapters, cover art and title/author tags, or keeps MP3 if you prefer.
 - **Tidy library.** Books are saved as `Author/Title/`. A download that turns out to hold several books is split into one folder per book.
@@ -264,7 +264,7 @@ so deleting that failed job cleans up only its own files.
 - **Manual Retry.** Clicking **Retry** keeps the same download ID and workspace state and prevents the same job from
   running twice concurrently.
 - **Cleanup.** Working files and checkpoints are preserved across failures and restarts, and are deleted automatically
-  when a download finishes cleanly or when you delete the download.
+  when a download finishes cleanly, when you cancel it, or when you delete the download. Cancelled rows stay in the queue with **Retry** (from scratch) and **Remove**, and are skipped by restart recovery.
 - **HTTP and chapter downloads.** Transfers resume with HTTP `Range` requests and `If-Range` / `ETag` / `Last-Modified`
   and length validation. If a server does not support `Range`, ignores it with `200 OK`, omits a usable identity
   validator, or the remote file/URL changes, Reverb safely restarts that file from byte 0 instead of splicing mismatched
@@ -321,12 +321,13 @@ queue downloads, read the queue and use the library file actions; it cannot read
 
 | Call | Purpose |
 | --- | --- |
-| `GET /api/client/info` | Server name, version, library folder, enabled catalogues, whether TorBox is on, and `capabilities` (including `progressive_search`) |
+| `GET /api/client/info` | Server name, version, library folder, enabled catalogues, whether TorBox is on, and `capabilities` (`progressive_search`, `cancel_download`) |
 | `POST /api/client/search/jobs` `{q, source?}` | Start a progressive multi-source search job (`202 Accepted` snapshot); poll `GET /api/client/search/jobs/<id>` and cancel with `DELETE /api/client/search/jobs/<id>` |
 | `GET /api/client/search?q=&source=` | Legacy blocking search (`source=all` or a catalogue id) |
 | `GET /api/client/discover?view=overview\|popular\|new\|trending\|genre&genre=` | Discover shelves served from durable daily cache (`refresh=1` triggers a coalesced background rebuild; response includes `cache` metadata) |
 | `POST /api/client/downloads` `{source, source_id, format?}` | Queue a search result |
 | `GET /api/client/downloads` | The queue, with status and progress |
+| `POST /api/client/downloads/<id>/cancel` | Cancel a queued or running download, discarding partial files and keeping the row as `cancelled` |
 | `GET /api/client/library`, `POST /api/client/library/rename\|split\|delete` | Books on the server and file actions |
 | `POST /api/client/torbox/cached` `{items: [{source, source_id}]}` | Which torrent results TorBox has cached (`cached`: true, false, or null when unknown). Search returns `torbox_badges: true` when this is worth asking |
 

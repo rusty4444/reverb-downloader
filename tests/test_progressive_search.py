@@ -118,7 +118,7 @@ class ProgressiveSearchTests(_HTTPSearchMixin, unittest.TestCase):
     def test_capabilities_advertised_on_info_and_client_info(self):
         st, info, _ = self._req("/api/info")
         self.assertEqual(st, 200)
-        self.assertEqual(info.get("capabilities"), {"progressive_search": True})
+        self.assertEqual(info.get("capabilities"), {"progressive_search": True, "cancel_download": True})
 
         st_unauth, _, _ = self._req("/api/client/info")
         self.assertEqual(st_unauth, 401)
@@ -126,7 +126,7 @@ class ProgressiveSearchTests(_HTTPSearchMixin, unittest.TestCase):
         key = app.create_access_key("Yarn")["key"]
         st_cli, cli_info, _ = self._req("/api/client/info", headers={"Authorization": f"Bearer {key}"})
         self.assertEqual(st_cli, 200)
-        self.assertEqual(cli_info.get("capabilities"), {"progressive_search": True})
+        self.assertEqual(cli_info.get("capabilities"), {"progressive_search": True, "cancel_download": True})
 
     def test_real_http_first_source_visible_while_slow_source_blocked_then_union(self):
         app.set_settings({"sources": {"librivox": True, "audiobookbay": True}})
