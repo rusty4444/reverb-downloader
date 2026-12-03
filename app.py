@@ -927,6 +927,7 @@ def abs_test(url="", api_key=""):
 
 def set_settings(new):
     current = get_settings()
+    prev_abs = dict(current.get("audiobookshelf") or {})
     for k in ("libraryPath", "format"):
         if k in new and new[k] is not None:
             current[k] = new[k]
@@ -1008,6 +1009,11 @@ def set_settings(new):
     current["libraryPath"] = str(current["libraryPath"]).strip() or DEFAULT_LIBRARY
     for k, v in current.items():
         set_setting(k, v)
+    if _abs_scope_key(prev_abs) != _abs_scope_key(current.get("audiobookshelf") or {}):
+        try:
+            owned_invalidate(mark_discover=False, clear_index=True)
+        except Exception:
+            pass
     return current
 
 
@@ -1542,7 +1548,7 @@ def _extract_wp_chapters(content):
     return ordered
 
 
-def search_goldenaudiobooks(q, limit=20):
+def search_goldenaudiobooks(q, limit=20, probe_duration=True):
     """Search goldenaudiobooks.com by post title/author via its WordPress REST API."""
     data = http_get_json(
         "https://goldenaudiobooks.com/wp-json/wp/v2/posts?search=%s&search_columns=post_title&per_page=%d&_embed=1" % (
@@ -1589,7 +1595,7 @@ def search_goldenaudiobooks(q, limit=20):
             "category": "",
             "description": desc,
         })
-    if books:
+    if books and probe_duration:
         def _fill_golden_dur(b):
             urls = [_golden_audio_url(u) for u in (b.get("chapter_urls") or [])]
             if urls:
@@ -1601,6 +1607,9 @@ def search_goldenaudiobooks(q, limit=20):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             list(pool.map(_fill_golden_dur, books[:12]))
     return books
+
+
+_orig_search_goldenaudiobooks = search_goldenaudiobooks
 
 
 def get_goldenaudiobooks_book(id):
@@ -1657,7 +1666,7 @@ def _prose_text(content_html):
 # LibriVox (via archive.org)
 # ---------------------------------------------------------------------------
 
-def search_librivox(q, limit=20):
+def search_librivox(q, limit=20, raise_on_error=False):
     def _search(query):
         url = ("https://archive.org/advancedsearch.php?"
                f"q={urllib.parse.quote(query)}"
@@ -1665,13 +1674,21 @@ def search_librivox(q, limit=20):
                f"&rows={limit}&output=json")
         try:
             data = http_get_json(url)
-            return data.get("response", {}).get("docs", [])
-        except Exception:
-            return []
+            if not isinstance(data, dict):
+                raise RuntimeError("Invalid LibriVox response")
+            return data.get("response", {}).get("docs", []), None
+        except Exception as e:
+            return [], e
 
-    docs = _search('collection:librivoxaudio title:"%s"' % q)
+    docs, err1 = _search('collection:librivoxaudio title:"%s"' % q)
+    err2 = None
     if not docs:
-        docs = _search('collection:librivoxaudio %s' % q)
+        docs, err2 = _search('collection:librivoxaudio %s' % q)
+    if not docs and raise_on_error:
+        if err2 is not None:
+            raise err2
+        if err1 is not None:
+            raise err1
     books = []
     seen = set()
     for d in docs:
@@ -1696,6 +1713,9 @@ def search_librivox(q, limit=20):
             "description": "",
         })
     return books
+
+
+_orig_search_librivox = search_librivox
 
 
 def search_librivox_by_identifier(identifier):
@@ -2407,18 +2427,10 @@ def _discover_scope_info(settings=None):
         name for name in ("fullaudiobooks", "goldenaudiobooks", "librivox")
         if src_cfg.get(name, True)
     ]
-    abs_cfg = s.get("audiobookshelf") or {}
-    abs_enabled = bool(abs_cfg.get("enabled") and abs_cfg.get("url") and abs_cfg.get("apiKey"))
-    if abs_enabled:
-        key_hash = hashlib.sha256(str(abs_cfg.get("apiKey") or "").encode("utf-8", "replace")).hexdigest()[:16]
-        raw_abs = "%s|%s|%s" % (
-            str(abs_cfg.get("url") or "").strip().rstrip("/"),
-            str(abs_cfg.get("libraryId") or "").strip(),
-            key_hash,
-        )
-        abs_scope = hashlib.sha256(raw_abs.encode("utf-8")).hexdigest()[:16]
-    else:
-        abs_scope = "none"
+    abs_cfg = dict(s.get("audiobookshelf") or {})
+    abs_key = _abs_scope_key(abs_cfg)
+    abs_enabled = bool(abs_key)
+    abs_scope = abs_key or "none"
     sources_scope = ",".join(enabled)
     scope_id = hashlib.sha256(f"v1|{sources_scope}|{abs_scope}".encode("utf-8")).hexdigest()[:16]
     return {
@@ -2426,6 +2438,7 @@ def _discover_scope_info(settings=None):
         "enabled": enabled,
         "abs_enabled": abs_enabled,
         "abs_scope": abs_scope,
+        "abs_cfg": abs_cfg,
         "irc_enabled": bool(src_cfg.get("irc", True)),
     }
 
@@ -2555,6 +2568,8 @@ def _discover_ensure_loaded():
                         raise ValueError("invalid discover snapshot schema")
                     if raw["key"] != p.stem:
                         raise ValueError("discover snapshot key mismatch")
+                    if raw.get("updated_at") is not None and raw.get("catalogue_updated_at") is None:
+                        raw["catalogue_updated_at"] = raw["updated_at"]
                     _discover_entries[raw["key"]] = raw
                 except Exception as e:
                     logging.warning("Ignoring corrupt discover cache file %s: %s", p.name, e)
@@ -2656,7 +2671,19 @@ def _discover_error_summary(errors):
     return "; ".join(parts)[:240]
 
 
-def _discover_call_owned_index(refresh=False):
+def _discover_catalogue_age_stale(entry, now):
+    """True when the snapshot has never fetched catalogues or its last catalogue fetch is >= 24h old."""
+    if not entry or entry.get("updated_at") is None:
+        return True
+    cat_ts = entry.get("catalogue_updated_at")
+    if cat_ts is None:
+        cat_ts = entry.get("updated_at")
+    return (float(now) - float(cat_ts)) >= DISCOVER_SNAPSHOT_TTL
+
+
+def _discover_call_owned_index(refresh=False, cfg=None, raise_on_error=False):
+    if owned_index is _orig_owned_index:
+        return owned_index(refresh=refresh, cfg=cfg, raise_on_error=raise_on_error)
     try:
         return owned_index(refresh=refresh)
     except TypeError:
@@ -2664,24 +2691,19 @@ def _discover_call_owned_index(refresh=False):
 
 
 def _discover_peek_fresh_mem_owned(scope_info, updated_at):
-    """Return in-memory owned index without any network call if fresh and newer than snapshot."""
+    """Non-blocking peek of in-memory owned index for exact scope without acquiring _owned_lock."""
     if not scope_info.get("abs_enabled"):
         return None
-    cfg = get_settings().get("audiobookshelf") or {}
-    key = "%s|%s" % (cfg.get("url"), cfg.get("libraryId") or "")
-    now = _discover_now()
-    with _owned_lock:
-        c = _owned_cache
-        if c["index"] is not None and c["key"] == key and c["at"] > 0:
-            if (now - c["at"]) < _OWNED_TTL and (updated_at is None or c["at"] >= float(updated_at)):
-                return c["index"]
-    return None
+    abs_scope = scope_info.get("abs_scope") or ""
+    if not abs_scope or abs_scope == "none":
+        return None
+    return _owned_peek_for_scope(abs_scope, now=time.time(), min_at=updated_at)
 
 
 def _discover_project_response(entry, view, source, genre, scope_info, show_owned, now, is_refreshing):
     has_good = bool(entry and entry.get("updated_at") is not None)
     updated_at = entry.get("updated_at") if has_good else None
-    age_stale = (not has_good) or ((now - float(updated_at)) >= DISCOVER_SNAPSHOT_TTL)
+    age_stale = _discover_catalogue_age_stale(entry, now)
     owned_stale = bool(entry and entry.get("owned_stale"))
     is_stale = age_stale or owned_stale
 
@@ -2778,23 +2800,34 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
 
     # Fast owned-only re-annotation path (catalogues still fresh, only library/ABS ownership changed)
     if mode == "owned" and has_prev_good and isinstance(prev.get("raw_shelves"), list):
-        try:
-            owned = _discover_call_owned_index(refresh=True) if scope_info.get("abs_enabled") else None
-        except Exception as e:
-            owned = None
-            err_msg = _sanitize_public_error(e, default="Audiobookshelf unavailable")
-        else:
-            err_msg = "Audiobookshelf unavailable" if (scope_info.get("abs_enabled") and owned is None) else None
+        err_msg = None
+        owned = None
+        if scope_info.get("abs_enabled"):
+            try:
+                owned = _discover_call_owned_index(
+                    refresh=True,
+                    cfg=scope_info.get("abs_cfg"),
+                    raise_on_error=True,
+                )
+            except Exception as e:
+                owned = None
+                err_msg = _sanitize_public_error(e, default="Audiobookshelf unavailable")
+            else:
+                if owned is None:
+                    err_msg = "Audiobookshelf unavailable"
 
         now_done = _discover_now()
         with _discover_store_lock:
             cur = dict(_discover_entries.get(key) or prev)
+            if cur.get("catalogue_updated_at") is None and cur.get("updated_at") is not None:
+                cur["catalogue_updated_at"] = cur["updated_at"]
             if scope_info.get("abs_enabled") and owned is None:
                 fails = int(cur.get("consecutive_failures") or 0) + 1
                 backoff = min(DISCOVER_RETRY_MAX, DISCOVER_RETRY_BASE * (2 ** (fails - 1)))
                 cur["consecutive_failures"] = fails
                 cur["next_retry_at"] = round(now_done + backoff, 3)
-                cur["last_error"] = err_msg or "Audiobookshelf unavailable"
+                cur["owned_stale"] = True
+                cur["last_error"] = f"Audiobookshelf: {err_msg or 'Audiobookshelf unavailable'}"[:240]
             else:
                 updated_shelves = []
                 for sh in cur.get("raw_shelves") or []:
@@ -2811,10 +2844,11 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
                 cur["raw_shelves"] = updated_shelves
                 cur["owned_checked"] = bool(owned)
                 cur["owned_stale"] = False
+                # Advance response updated_at, but preserve catalogue_updated_at so daily catalogue TTL is not postponed.
                 cur["updated_at"] = _discover_next_updated_at(cur.get("updated_at"), now_done)
-                cur["consecutive_failures"] = 0
-                cur["next_retry_at"] = 0.0
                 if not cur.get("errors"):
+                    cur["consecutive_failures"] = 0
+                    cur["next_retry_at"] = 0.0
                     cur["last_error"] = None
             _discover_entries[key] = cur
             _discover_persist_entry_locked(cur)
@@ -2826,10 +2860,36 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
 
     _, shelf_specs = _discover_shelf_specs(view, source, genre, limit, scope_info["enabled"])
     owned = None
-    try:
-        owned = _discover_call_owned_index(refresh=force_upstream)
-    except Exception:
-        owned = None
+    abs_error = None
+    if scope_info.get("abs_enabled"):
+        try:
+            owned = _discover_call_owned_index(
+                refresh=force_upstream,
+                cfg=scope_info.get("abs_cfg"),
+                raise_on_error=True,
+            )
+            if owned is None:
+                abs_error = "Audiobookshelf unavailable"
+        except Exception as e:
+            owned = None
+            abs_error = _sanitize_public_error(e, default="Audiobookshelf unavailable")
+
+    prev_had_same_scope_owned = (
+        has_prev_good
+        and prev.get("abs_scope") == scope_info["abs_scope"]
+        and bool(prev.get("owned_checked"))
+    )
+    prev_owned_map = {}
+    if prev_had_same_scope_owned:
+        for sh in prev.get("raw_shelves") or []:
+            if not isinstance(sh, dict):
+                continue
+            for b in sh.get("books") or []:
+                if not isinstance(b, dict):
+                    continue
+                bk = (str(b.get("source") or ""), str(b.get("source_id") or ""))
+                if bk[0] and bk[1]:
+                    prev_owned_map[bk] = bool(b.get("_in_library"))
 
     def _run_spec(spec):
         sid, title, subtitle, src, sh, g, lim = spec
@@ -2847,7 +2907,13 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
             if not is_audiobook_candidate(b):
                 continue
             nb = _discover_clean_book_for_store(b)
-            nb["_in_library"] = bool(is_owned(nb, owned)) if owned else False
+            if owned is not None:
+                nb["_in_library"] = bool(is_owned(nb, owned))
+            elif abs_error is not None and prev_had_same_scope_owned:
+                bk = (str(nb.get("source") or ""), str(nb.get("source_id") or ""))
+                nb["_in_library"] = bool(prev_owned_map.get(bk, False))
+            else:
+                nb["_in_library"] = False
             raw_books.append(nb)
         return {
             "id": sid,
@@ -2892,10 +2958,20 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
                 merged_shelves.append(spec_results[sid])
         elif sid in prev_shelves_by_id:
             # Partial failure: preserve last-good shelf for the failed source
-            merged_shelves.append(prev_shelves_by_id[sid])
+            kept_sh = prev_shelves_by_id[sid]
+            if owned is not None:
+                re_books = []
+                for b in kept_sh.get("books") or []:
+                    if isinstance(b, dict):
+                        nb = dict(b)
+                        nb["_in_library"] = bool(is_owned(nb, owned))
+                        re_books.append(nb)
+                kept_sh = {**kept_sh, "books": re_books}
+            merged_shelves.append(kept_sh)
 
     now_done = _discover_now()
     err_summary = _discover_error_summary(errors)
+    abs_err_summary = f"Audiobookshelf: {abs_error}"[:240] if abs_error else None
 
     with _discover_store_lock:
         cur = dict(_discover_entries.get(key) or prev)
@@ -2914,10 +2990,13 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
             cur["consecutive_failures"] = fails
             cur["next_retry_at"] = round(now_done + backoff, 3)
             cur["errors"] = errors
-            cur["last_error"] = err_summary or "Catalogue unavailable"
+            cur["last_error"] = err_summary or abs_err_summary or "Catalogue unavailable"
+            if abs_error and has_prev_good:
+                cur["owned_stale"] = True
             if not has_prev_good:
                 cur["raw_shelves"] = []
                 cur["updated_at"] = None
+                cur["catalogue_updated_at"] = None
                 cur["owned_checked"] = False
             _discover_entries[key] = cur
             _discover_persist_entry_locked(cur)
@@ -2929,12 +3008,18 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
             backoff = min(DISCOVER_RETRY_MAX, DISCOVER_RETRY_BASE * (2 ** (fails - 1)))
             cur["raw_shelves"] = merged_shelves
             cur["errors"] = errors
-            cur["last_error"] = err_summary
+            if abs_err_summary:
+                cur["last_error"] = (f"{err_summary}; {abs_err_summary}" if err_summary else abs_err_summary)[:240]
+                cur["owned_checked"] = True if prev_had_same_scope_owned else False
+                cur["owned_stale"] = True
+            else:
+                cur["last_error"] = err_summary
+                cur["owned_checked"] = bool(owned) if scope_info.get("abs_enabled") else False
+                cur["owned_stale"] = False
             cur["consecutive_failures"] = fails
             cur["next_retry_at"] = round(now_done + backoff, 3)
-            cur["owned_checked"] = bool(owned) if owned is not None else bool(cur.get("owned_checked"))
-            cur["owned_stale"] = False
             cur["updated_at"] = _discover_next_updated_at(cur.get("updated_at"), now_done)
+            cur["catalogue_updated_at"] = round(float(now_done), 3)
             _discover_entries[key] = cur
             rec_changed = _discover_index_books_locked(merged_shelves, now_done)
             _discover_persist_entry_locked(cur)
@@ -2942,15 +3027,27 @@ def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="f
                 _discover_persist_records_locked()
             return
 
-        # Complete success (zero failed specs)
+        # Complete catalogue success (zero failed specs)
         cur["raw_shelves"] = merged_shelves
         cur["errors"] = {}
-        cur["last_error"] = None
-        cur["consecutive_failures"] = 0
-        cur["next_retry_at"] = 0.0
-        cur["owned_checked"] = bool(owned)
-        cur["owned_stale"] = False
         cur["updated_at"] = _discover_next_updated_at(cur.get("updated_at"), now_done)
+        cur["catalogue_updated_at"] = round(float(now_done), 3)
+        if abs_error is not None:
+            # Accept healthy catalogue updates while preserving last-good same-scope ownership,
+            # surfacing sanitized ABS error and scheduling bounded owned retry.
+            fails = int(cur.get("consecutive_failures") or 0) + 1
+            backoff = min(DISCOVER_RETRY_MAX, DISCOVER_RETRY_BASE * (2 ** (fails - 1)))
+            cur["consecutive_failures"] = fails
+            cur["next_retry_at"] = round(now_done + backoff, 3)
+            cur["last_error"] = abs_err_summary
+            cur["owned_checked"] = True if prev_had_same_scope_owned else False
+            cur["owned_stale"] = True
+        else:
+            cur["last_error"] = None
+            cur["consecutive_failures"] = 0
+            cur["next_retry_at"] = 0.0
+            cur["owned_checked"] = bool(owned)
+            cur["owned_stale"] = False
         _discover_entries[key] = cur
         rec_changed = _discover_index_books_locked(merged_shelves, now_done)
         _discover_persist_entry_locked(cur)
@@ -3002,6 +3099,7 @@ def get_discover_response(view="overview", source="all", genre="", limit=None, r
                 "owned_checked": False,
                 "owned_stale": False,
                 "updated_at": None,
+                "catalogue_updated_at": None,
                 "last_error": None,
                 "consecutive_failures": 0,
                 "next_retry_at": 0.0,
@@ -3012,24 +3110,25 @@ def get_discover_response(view="overview", source="all", genre="", limit=None, r
             entry["last_accessed_at"] = round(float(now), 3)
 
         has_good = entry.get("updated_at") is not None
-        age_stale = (not has_good) or ((now - float(entry["updated_at"])) >= DISCOVER_SNAPSHOT_TTL)
+        age_stale = _discover_catalogue_age_stale(entry, now)
         owned_stale = bool(entry.get("owned_stale"))
-        is_stale = age_stale or owned_stale
+        has_cat_errors = bool(entry.get("errors"))
         next_retry_at = float(entry.get("next_retry_at") or 0.0)
+        needs_full = (age_stale or has_cat_errors) and now >= next_retry_at
+        needs_owned = owned_stale and not age_stale and not has_cat_errors and has_good and now >= next_retry_at
 
         if refresh:
             _discover_schedule_refresh_locked(
                 key, scope_info, view, source, genre, limit, mode="full", force_upstream=True,
             )
-        elif is_stale and now >= next_retry_at:
-            if owned_stale and not age_stale and has_good:
-                _discover_schedule_refresh_locked(
-                    key, scope_info, view, source, genre, limit, mode="owned", force_upstream=False,
-                )
-            else:
-                _discover_schedule_refresh_locked(
-                    key, scope_info, view, source, genre, limit, mode="full", force_upstream=has_good,
-                )
+        elif needs_full:
+            _discover_schedule_refresh_locked(
+                key, scope_info, view, source, genre, limit, mode="full", force_upstream=has_good,
+            )
+        elif needs_owned:
+            _discover_schedule_refresh_locked(
+                key, scope_info, view, source, genre, limit, mode="owned", force_upstream=False,
+            )
 
         is_refreshing = key in _discover_inflight
         return _discover_project_response(entry, view, source, genre, scope_info, show_owned, now, is_refreshing)
@@ -3092,12 +3191,13 @@ def discover_run_due_refreshes(now=None, include_default=True):
         for k, view, source, genre, limit in candidates:
             entry = _discover_entries.get(k)
             has_good = bool(entry and entry.get("updated_at") is not None)
-            age_stale = (not has_good) or ((now_t - float(entry["updated_at"])) >= DISCOVER_SNAPSHOT_TTL)
+            age_stale = _discover_catalogue_age_stale(entry, now_t)
             owned_stale = bool(entry and entry.get("owned_stale"))
+            has_cat_errors = bool(entry and entry.get("errors"))
             next_retry_at = float((entry or {}).get("next_retry_at") or 0.0)
-            if not (age_stale or owned_stale):
-                continue
-            if now_t < next_retry_at:
+            needs_full = (age_stale or has_cat_errors) and now_t >= next_retry_at
+            needs_owned = owned_stale and not age_stale and not has_cat_errors and has_good and now_t >= next_retry_at
+            if not (needs_full or needs_owned):
                 continue
             if entry is None:
                 _discover_entries[k] = {
@@ -3112,12 +3212,13 @@ def discover_run_due_refreshes(now=None, include_default=True):
                     "owned_checked": False,
                     "owned_stale": False,
                     "updated_at": None,
+                    "catalogue_updated_at": None,
                     "last_error": None,
                     "consecutive_failures": 0,
                     "next_retry_at": 0.0,
                     "last_accessed_at": round(now_t, 3),
                 }
-            mode = "owned" if (owned_stale and not age_stale and has_good) else "full"
+            mode = "owned" if needs_owned else "full"
             if _discover_schedule_refresh_locked(
                 k, scope_info, view, source, genre, limit, mode=mode, force_upstream=(mode == "full" and has_good),
             ):
@@ -8084,7 +8185,43 @@ _SOURCE_LABELS = {
 
 _OWNED_TTL = 300
 _owned_lock = threading.Lock()
-_owned_cache = {"at": 0.0, "key": "", "index": None}
+_owned_cache = {"at": 0.0, "key": "", "gen": 0, "index": None}
+_owned_snapshot = {"at": 0.0, "key": "", "gen": 0, "index": None}
+
+
+def _abs_scope_key(cfg=None):
+    """Credential-sensitive scope key for Audiobookshelf (URL + libraryId + apiKey hash)."""
+    if cfg is None:
+        cfg = get_settings().get("audiobookshelf") or {}
+    if not cfg.get("enabled") or not cfg.get("url") or not cfg.get("apiKey"):
+        return ""
+    key_hash = hashlib.sha256(str(cfg.get("apiKey") or "").encode("utf-8", "replace")).hexdigest()[:16]
+    raw = "%s|%s|%s" % (
+        str(cfg.get("url") or "").strip().rstrip("/"),
+        str(cfg.get("libraryId") or "").strip(),
+        key_hash,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _owned_generation():
+    """Lock-free read of the current owned-cache generation."""
+    return int(_owned_snapshot.get("gen") or 0)
+
+
+def _owned_peek_for_scope(expected_key, now=None, min_at=None):
+    """Lock-free peek of an immutable in-memory owned index for an exact ABS scope."""
+    if not expected_key:
+        return None
+    snap = _owned_snapshot
+    if snap["index"] is None or snap["key"] != expected_key or snap["at"] <= 0.0:
+        return None
+    now_t = time.time() if now is None else float(now)
+    if (now_t - snap["at"]) >= _OWNED_TTL:
+        return None
+    if min_at is not None and snap["at"] < float(min_at):
+        return None
+    return snap["index"]
 _OWNED_NOISE = re.compile(
     r"\b(?:unabridged|abridged|audiobooks?|audio book|full cast edition|full cast|updated version(?: \d+)?|"
     r"a novel|dramati[sz]ed|dramati[sz]ation|special edition|anniversary edition)\b"
@@ -8138,52 +8275,93 @@ def _owned_surnames(text):
     return out
 
 
-def owned_index(refresh=False):
+def owned_index(refresh=False, cfg=None, raise_on_error=False):
     """Titles and author words of every book in the Audiobookshelf library, or None when unavailable.
 
-    Cached for a few minutes. Any failure returns None so nothing is hidden or marked by mistake.
+    Cached for a few minutes with credential-sensitive scoping and generation fencing.
+    All network I/O runs outside _owned_lock so warm peeks and HTTP handlers never block.
     """
-    cfg = get_settings().get("audiobookshelf") or {}
-    if not cfg.get("enabled") or not cfg.get("url") or not cfg.get("apiKey"):
+    global _owned_snapshot
+    cfg_snap = dict(cfg) if cfg is not None else dict(get_settings().get("audiobookshelf") or {})
+    key = _abs_scope_key(cfg_snap)
+    if not key:
         return None
-    key = "%s|%s" % (cfg.get("url"), cfg.get("libraryId") or "")
     with _owned_lock:
-        c = _owned_cache
-        if not refresh and c["index"] is not None and c["key"] == key and time.time() - c["at"] < _OWNED_TTL:
+        c = dict(_owned_cache)
+        start_gen = c["gen"]
+        if not refresh and c["index"] is not None and c["key"] == key and c["at"] > 0.0 and (time.time() - c["at"]) < _OWNED_TTL:
             return c["index"]
-        try:
-            lib_id = _abs_resolve_library_id(cfg)
-            if not lib_id:
-                return None
-            res = _abs_request(cfg, "GET", f"/api/libraries/{lib_id}/items?limit=0&minified=1", timeout=60)
-            titles = {}
-            raw_titles = {}
-            for item in res.get("results") or []:
-                meta = ((item.get("media") or {}).get("metadata")) or {}
-                title = _owned_norm(meta.get("title"))
-                if not title:
-                    continue
-                raw_titles[str(meta.get("title"))] = title
-                entry = titles.setdefault(title, {"authors": set(), "surnames": set(), "series": set()})
-                entry["authors"].update(_owned_author_tokens(meta.get("authorName")))
-                entry["surnames"].update(_owned_surnames(meta.get("authorName")))
-                entry["series"].update(w for w in _owned_norm(meta.get("seriesName")).split() if not w.isdigit())
-            count = len(titles)
-            _owned_add_aliases(titles, raw_titles)
-            index = {"titles": titles, "count": count}
-            c.update(at=time.time(), key=key, index=index)
+    try:
+        lib_id = _abs_resolve_library_id(cfg_snap)
+        if not lib_id:
+            if raise_on_error:
+                raise RuntimeError("Audiobookshelf library unavailable")
+            return None
+        res = _abs_request(cfg_snap, "GET", f"/api/libraries/{lib_id}/items?limit=0&minified=1", timeout=60)
+        titles = {}
+        raw_titles = {}
+        for item in res.get("results") or []:
+            meta = ((item.get("media") or {}).get("metadata")) or {}
+            title = _owned_norm(meta.get("title"))
+            if not title:
+                continue
+            raw_titles[str(meta.get("title"))] = title
+            entry = titles.setdefault(title, {"authors": set(), "surnames": set(), "series": set()})
+            entry["authors"].update(_owned_author_tokens(meta.get("authorName")))
+            entry["surnames"].update(_owned_surnames(meta.get("authorName")))
+            entry["series"].update(w for w in _owned_norm(meta.get("seriesName")).split() if not w.isdigit())
+        count = len(titles)
+        _owned_add_aliases(titles, raw_titles)
+        frozen_titles = {
+            t: {
+                "authors": frozenset(v["authors"]),
+                "surnames": frozenset(v["surnames"]),
+                "series": frozenset(v["series"]),
+            }
+            for t, v in titles.items()
+        }
+        index = {"titles": frozen_titles, "count": count}
+    except Exception as e:
+        logging.warning("Could not read the Audiobookshelf library for owned-book matching: %s", _sanitize_public_error(e))
+        if raise_on_error:
+            raise
+        # Never fallback across credential/scope changes, invalidations, or explicit refreshes.
+        with _owned_lock:
+            c = _owned_cache
+            if (
+                not refresh
+                and c["index"] is not None
+                and c["at"] > 0.0
+                and c["key"] == key
+                and c["gen"] == start_gen
+                and _abs_scope_key() == key
+            ):
+                return c["index"]
+        return None
+    live_key = _abs_scope_key()
+    now_pub = time.time()
+    with _owned_lock:
+        if live_key == key and _owned_cache["gen"] == start_gen:
+            _owned_cache.update(at=now_pub, key=key, index=index)
+            _owned_snapshot = dict(_owned_cache)
             return index
-        except Exception as e:
-            logging.warning("Could not read the Audiobookshelf library for owned-book matching: %s", e)
-            return c["index"] if c["key"] == key else None
+    # Scope or generation departed while fetch was in flight; discard stale result.
+    return None
 
 
 _orig_owned_index = owned_index
 
 
-def owned_invalidate(mark_discover=True):
+def owned_invalidate(mark_discover=True, clear_index=False):
+    global _owned_snapshot
+    live_key = _abs_scope_key()
     with _owned_lock:
+        _owned_cache["gen"] = int(_owned_cache.get("gen") or 0) + 1
         _owned_cache["at"] = 0.0
+        if clear_index or (_owned_cache["key"] and _owned_cache["key"] != live_key):
+            _owned_cache["index"] = None
+            _owned_cache["key"] = ""
+        _owned_snapshot = dict(_owned_cache)
     if mark_discover:
         try:
             _discover_on_owned_invalidated()
@@ -8267,6 +8445,8 @@ SEARCH_JOB_MAX_ACTIVE_PER_OWNER = 4
 SEARCH_JOB_MAX_ACTIVE_GLOBAL = 16
 SEARCH_JOB_MAX_RETAINED_PER_OWNER = 16
 SEARCH_JOB_MAX_RETAINED_GLOBAL = 64
+SEARCH_JOB_MAX_PHYSICAL_TASKS_PER_OWNER = 16
+SEARCH_JOB_MAX_PHYSICAL_TASKS = 32
 SEARCH_JOB_DEADLINE_SEC = 45.0
 SEARCH_JOB_TTL_SEC = 180.0
 
@@ -8277,11 +8457,34 @@ _SEARCH_SOURCE_ORDER = {
 
 _search_jobs_lock = threading.RLock()
 _search_jobs = {}  # search_id -> _SearchJob
+_search_physical_global = 0
+_search_physical_by_owner = {}  # owner_id -> int physical queued+running tasks
+_search_pool_epoch = 0
 _search_pool = None
 _search_pool_lock = threading.Lock()
 _search_owned_pool = None
 _search_owned_lock = threading.Lock()
-_search_owned_inflight = set()  # abs_key strings currently refreshing
+_search_owned_inflight = set()  # (abs_key, abs_gen) currently refreshing
+
+
+def _search_physical_stats():
+    with _search_jobs_lock:
+        return {
+            "global": int(_search_physical_global),
+            "by_owner": dict(_search_physical_by_owner),
+        }
+
+
+def _search_release_physical_slot_locked(owner_id, epoch):
+    global _search_physical_global
+    if epoch != _search_pool_epoch:
+        return
+    _search_physical_global = max(0, _search_physical_global - 1)
+    cur = _search_physical_by_owner.get(owner_id, 0) - 1
+    if cur <= 0:
+        _search_physical_by_owner.pop(owner_id, None)
+    else:
+        _search_physical_by_owner[owner_id] = cur
 
 
 class SearchJobError(Exception):
@@ -8317,68 +8520,89 @@ def _get_search_owned_pool():
         return _search_owned_pool
 
 
-def _owned_index_cached_only():
-    """Non-blocking owned-index check for progressive search.
+def _owned_index_cached_only(abs_cfg=None):
+    """Non-blocking, lock-free owned-index check for progressive search.
 
-    Returns (index_or_None, should_refresh_bg, abs_key).
-    Never performs blocking Audiobookshelf HTTP or invokes slow mocks synchronously.
+    Returns (index_or_None, should_refresh_bg, abs_key, abs_cfg_snap, abs_gen).
+    Never acquires _owned_lock or performs blocking Audiobookshelf HTTP synchronously.
     """
-    cfg = get_settings().get("audiobookshelf") or {}
-    abs_enabled = bool(cfg.get("enabled") and cfg.get("url") and cfg.get("apiKey"))
-    key = "%s|%s" % (cfg.get("url"), cfg.get("libraryId") or "") if abs_enabled else ""
+    cfg = dict(abs_cfg) if abs_cfg is not None else dict(get_settings().get("audiobookshelf") or {})
+    key = _abs_scope_key(cfg)
+    abs_gen = _owned_generation()
     if owned_index is not _orig_owned_index:
-        return None, True, key or "__patched__"
-    if not abs_enabled:
-        return None, False, ""
-    now = time.time()
-    with _owned_lock:
-        c = _owned_cache
-        if c["index"] is not None and c["key"] == key and c["at"] > 0 and (now - c["at"]) < _OWNED_TTL:
-            return c["index"], False, key
-    return None, True, key
+        return None, True, key or "__patched__", cfg, abs_gen
+    if not key:
+        return None, False, "", cfg, abs_gen
+    snap = _owned_snapshot
+    if snap["index"] is not None and snap["key"] == key and snap["at"] > 0.0 and (time.time() - snap["at"]) < _OWNED_TTL:
+        return snap["index"], False, key, cfg, int(snap.get("gen") or 0)
+    return None, True, key, cfg, abs_gen
 
 
-def _search_schedule_owned_bg(abs_key):
+def _search_owned_scope_matches(expected_key, expected_gen):
+    if not expected_key:
+        return False
+    live_gen = _owned_generation()
+    if live_gen != expected_gen:
+        return False
+    live_key = _abs_scope_key()
+    if owned_index is not _orig_owned_index:
+        return (live_key or "__patched__") == expected_key
+    return live_key == expected_key
+
+
+def _search_schedule_owned_bg(abs_key, abs_cfg, abs_gen):
     if not abs_key:
         return
+    token = (abs_key, int(abs_gen))
     with _search_owned_lock:
-        if abs_key in _search_owned_inflight:
+        if token in _search_owned_inflight or len(_search_owned_inflight) >= 8:
             return
-        _search_owned_inflight.add(abs_key)
+        _search_owned_inflight.add(token)
+
+    cfg_copy = dict(abs_cfg or {})
 
     def _run():
         try:
-            idx = owned_index()
-            if idx is not None:
-                with _search_jobs_lock:
-                    for job in list(_search_jobs.values()):
-                        if job.canceled or job.abs_key != abs_key:
-                            continue
-                        for b in job.books_by_key.values():
-                            b["in_library"] = bool(is_owned(b, idx))
-                        job.books = sorted(
-                            job.books_by_key.values(),
-                            key=lambda x: (
-                                _SEARCH_SOURCE_ORDER.get(x["source"], 9),
-                                str(x.get("title") or "").lower(),
-                                str(x.get("source_id") or ""),
-                            ),
-                        )
+            if not _search_owned_scope_matches(abs_key, abs_gen):
+                return
+            if owned_index is _orig_owned_index:
+                idx = owned_index(cfg=cfg_copy)
+            else:
+                idx = owned_index()
+            if idx is None:
+                return
+            if not _search_owned_scope_matches(abs_key, abs_gen):
+                return
+            with _search_jobs_lock:
+                for job in list(_search_jobs.values()):
+                    if job.canceled or job.abs_key != abs_key or job.abs_gen != abs_gen:
+                        continue
+                    for b in job.books_by_key.values():
+                        b["in_library"] = bool(is_owned(b, idx))
+                    job.books = sorted(
+                        job.books_by_key.values(),
+                        key=lambda x: (
+                            _SEARCH_SOURCE_ORDER.get(x["source"], 9),
+                            str(x.get("title") or "").lower(),
+                            str(x.get("source_id") or ""),
+                        ),
+                    )
         except Exception:
             pass
         finally:
             with _search_owned_lock:
-                _search_owned_inflight.discard(abs_key)
+                _search_owned_inflight.discard(token)
 
     try:
         _get_search_owned_pool().submit(_run)
     except Exception:
         with _search_owned_lock:
-            _search_owned_inflight.discard(abs_key)
+            _search_owned_inflight.discard(token)
 
 
 class _SearchJob:
-    def __init__(self, search_id, owner_id, q, source, pending_sources, torbox_badges, abs_key, created_at, deadline_at):
+    def __init__(self, search_id, owner_id, q, source, pending_sources, torbox_badges, abs_key, abs_gen, created_at, deadline_at):
         self.search_id = search_id
         self.owner_id = owner_id
         self.q = q
@@ -8393,6 +8617,7 @@ class _SearchJob:
         self.timed_out = False
         self.torbox_badges = bool(torbox_badges)
         self.abs_key = abs_key
+        self.abs_gen = int(abs_gen)
         self.created_at = created_at
         self.deadline_at = deadline_at
         self.finished_at = created_at if self.done else None
@@ -8418,11 +8643,7 @@ def _search_enforce_deadline_locked(job, now):
         for src in list(job.pending_sources):
             job.errors.setdefault(src, "Search timed out")
         job.pending_sources = []
-        for fut in job.futures:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+        job.futures = []
 
 
 def _search_jobs_cleanup_locked(now):
@@ -8461,26 +8682,22 @@ def _search_jobs_revoke_owner(owner_id):
                     job.done = True
                     job.pending_sources = []
                     job.finished_at = now
-                for fut in job.futures:
-                    try:
-                        fut.cancel()
-                    except Exception:
-                        pass
+                job.futures = []
 
 
 def _search_jobs_reset_state():
     """Clear progressive search jobs (test helper)."""
+    global _search_physical_global, _search_pool_epoch
     with _search_jobs_lock:
         for job in list(_search_jobs.values()):
             job.canceled = True
             job.done = True
             job.pending_sources = []
-            for fut in job.futures:
-                try:
-                    fut.cancel()
-                except Exception:
-                    pass
+            job.futures = []
         _search_jobs.clear()
+        _search_pool_epoch += 1
+        _search_physical_global = 0
+        _search_physical_by_owner.clear()
     with _search_owned_lock:
         _search_owned_inflight.clear()
 
@@ -8491,9 +8708,23 @@ def _build_progressive_search_tasks(q, source, s):
     if (source in ("all", "fullaudiobooks")) and src_cfg.get("fullaudiobooks"):
         tasks["fullaudiobooks"] = lambda: search_fullaudiobooks(q, 20)
     if (source in ("all", "goldenaudiobooks")) and src_cfg.get("goldenaudiobooks"):
-        tasks["goldenaudiobooks"] = lambda: search_goldenaudiobooks(q, 20)
+        def _golden():
+            if search_goldenaudiobooks is _orig_search_goldenaudiobooks:
+                return search_goldenaudiobooks(q, 20, probe_duration=False)
+            try:
+                return search_goldenaudiobooks(q, 20, probe_duration=False)
+            except TypeError:
+                return search_goldenaudiobooks(q, 20)
+        tasks["goldenaudiobooks"] = _golden
     if (source in ("all", "librivox")) and src_cfg.get("librivox"):
-        tasks["librivox"] = lambda: search_librivox(q, 20)
+        def _librivox():
+            if search_librivox is _orig_search_librivox:
+                return search_librivox(q, 20, raise_on_error=True)
+            try:
+                return search_librivox(q, 20, raise_on_error=True)
+            except TypeError:
+                return search_librivox(q, 20)
+        tasks["librivox"] = _librivox
     if (source in ("all", "irc")) and src_cfg.get("irc"):
         tasks["irc"] = lambda: search_irc(q, 25)
     if (source in ("all", "magnet")) and q.startswith("magnet:?"):
@@ -8510,6 +8741,7 @@ def _build_progressive_search_tasks(q, source, s):
 
 
 def create_search_job(q, source="all", owner_id="anon"):
+    global _search_physical_global
     q = str(q or "").strip()
     if not q:
         raise SearchJobError("Query required", status=400)
@@ -8518,12 +8750,13 @@ def create_search_job(q, source="all", owner_id="anon"):
     tasks = _build_progressive_search_tasks(q, source, s)
     tb = s.get("torbox") or {}
     torbox_badges = bool(tb.get("enabled") and tb.get("apiKey") and tb.get("badge", True))
-    owned_cached, need_owned_bg, abs_key = _owned_index_cached_only()
+    owned_cached, need_owned_bg, abs_key, abs_cfg, abs_gen = _owned_index_cached_only(s.get("audiobookshelf"))
 
     now = _search_now()
+    need_slots = len(tasks)
     with _search_jobs_lock:
         _search_jobs_cleanup_locked(now)
-        if tasks:
+        if need_slots:
             owner_active = sum(1 for j in _search_jobs.values() if j.owner_id == owner_id and not j.done)
             if owner_active >= SEARCH_JOB_MAX_ACTIVE_PER_OWNER:
                 raise SearchJobError(
@@ -8538,12 +8771,31 @@ def create_search_job(q, source="all", owner_id="anon"):
                     status=503,
                     retry_after=2,
                 )
+            owner_phys = _search_physical_by_owner.get(owner_id, 0)
+            if owner_phys + need_slots > SEARCH_JOB_MAX_PHYSICAL_TASKS_PER_OWNER:
+                raise SearchJobError(
+                    "Too many search tasks in progress. Wait for earlier searches to finish.",
+                    status=429,
+                    retry_after=2,
+                )
+            if _search_physical_global + need_slots > SEARCH_JOB_MAX_PHYSICAL_TASKS:
+                raise SearchJobError(
+                    "Search workers are busy. Try again shortly.",
+                    status=503,
+                    retry_after=2,
+                )
         while sum(1 for j in _search_jobs.values() if j.owner_id == owner_id) >= SEARCH_JOB_MAX_RETAINED_PER_OWNER:
             if not _search_jobs_evict_completed_locked(owner_id=owner_id):
                 raise SearchJobError("Too many retained searches.", status=429, retry_after=2)
         while len(_search_jobs) >= SEARCH_JOB_MAX_RETAINED_GLOBAL:
             if not _search_jobs_evict_completed_locked(owner_id=None):
                 raise SearchJobError("Search queue is busy. Try again shortly.", status=503, retry_after=2)
+
+        # Reserve physical work capacity BEFORE enqueueing anything.
+        slot_epoch = _search_pool_epoch
+        if need_slots:
+            _search_physical_global += need_slots
+            _search_physical_by_owner[owner_id] = _search_physical_by_owner.get(owner_id, 0) + need_slots
 
         search_id = secrets.token_hex(16)
         while search_id in _search_jobs:
@@ -8556,6 +8808,7 @@ def create_search_job(q, source="all", owner_id="anon"):
             pending_sources=list(tasks.keys()),
             torbox_badges=torbox_badges,
             abs_key=abs_key,
+            abs_gen=abs_gen,
             created_at=now,
             deadline_at=now + SEARCH_JOB_DEADLINE_SEC,
         )
@@ -8563,62 +8816,68 @@ def create_search_job(q, source="all", owner_id="anon"):
         initial_snap = job.snapshot()
 
     if tasks and need_owned_bg:
-        _search_schedule_owned_bg(abs_key)
+        _search_schedule_owned_bg(abs_key, abs_cfg, abs_gen)
 
     if tasks:
         pool = _get_search_pool()
 
         def _run_provider(job_ref, src_name, fn):
-            with _search_jobs_lock:
-                _search_enforce_deadline_locked(job_ref, _search_now())
-                if job_ref.done or job_ref.canceled or job_ref.timed_out:
-                    return
-            results = None
-            err_msg = None
             try:
-                results = fn()
-            except Exception as e:
-                err_msg = _sanitize_public_error(e, query=job_ref.q, default="Search failed")
-            cur_owned, _, _ = _owned_index_cached_only()
-            if cur_owned is None:
-                cur_owned = owned_cached
-            now_fin = _search_now()
-            with _search_jobs_lock:
-                _search_enforce_deadline_locked(job_ref, now_fin)
-                if job_ref.done or job_ref.canceled or job_ref.timed_out:
-                    return
-                if err_msg is not None:
-                    job_ref.errors[src_name] = err_msg
-                else:
-                    for raw in results or []:
-                        if not isinstance(raw, dict):
-                            continue
-                        if not is_audiobook_candidate(raw):
-                            continue
-                        b = dict(raw)
-                        b_src = str(b.get("source") or src_name)
-                        b_sid = str(b.get("source_id") or "")
-                        b["source"] = b_src
-                        b["source_id"] = b_sid
-                        b["in_library"] = bool(is_owned(b, cur_owned)) if cur_owned else False
-                        dk = (b_src, b_sid)
-                        if dk not in job_ref.books_by_key:
-                            job_ref.books_by_key[dk] = b
-                    job_ref.books = sorted(
-                        job_ref.books_by_key.values(),
-                        key=lambda x: (
-                            _SEARCH_SOURCE_ORDER.get(x["source"], 9),
-                            str(x.get("title") or "").lower(),
-                            str(x.get("source_id") or ""),
-                        ),
-                    )
-                if src_name in job_ref.pending_sources:
-                    job_ref.pending_sources.remove(src_name)
-                if src_name not in job_ref.completed_sources:
-                    job_ref.completed_sources.append(src_name)
-                if not job_ref.pending_sources:
-                    job_ref.done = True
-                    job_ref.finished_at = now_fin
+                with _search_jobs_lock:
+                    _search_enforce_deadline_locked(job_ref, _search_now())
+                    if job_ref.done or job_ref.canceled or job_ref.timed_out:
+                        return
+                results = None
+                err_msg = None
+                try:
+                    results = fn()
+                except Exception as e:
+                    err_msg = _sanitize_public_error(e, query=job_ref.q, default="Search failed")
+                cur_owned = None
+                if job_ref.abs_key and _search_owned_scope_matches(job_ref.abs_key, job_ref.abs_gen):
+                    cur_owned = _owned_peek_for_scope(job_ref.abs_key)
+                    if cur_owned is None and owned_cached is not None:
+                        cur_owned = owned_cached
+                now_fin = _search_now()
+                with _search_jobs_lock:
+                    _search_enforce_deadline_locked(job_ref, now_fin)
+                    if job_ref.done or job_ref.canceled or job_ref.timed_out:
+                        return
+                    if err_msg is not None:
+                        job_ref.errors[src_name] = err_msg
+                    else:
+                        for raw in results or []:
+                            if not isinstance(raw, dict):
+                                continue
+                            if not is_audiobook_candidate(raw):
+                                continue
+                            b = dict(raw)
+                            b_src = str(b.get("source") or src_name)
+                            b_sid = str(b.get("source_id") or "")
+                            b["source"] = b_src
+                            b["source_id"] = b_sid
+                            b["in_library"] = bool(is_owned(b, cur_owned)) if cur_owned else False
+                            dk = (b_src, b_sid)
+                            if dk not in job_ref.books_by_key:
+                                job_ref.books_by_key[dk] = b
+                        job_ref.books = sorted(
+                            job_ref.books_by_key.values(),
+                            key=lambda x: (
+                                _SEARCH_SOURCE_ORDER.get(x["source"], 9),
+                                str(x.get("title") or "").lower(),
+                                str(x.get("source_id") or ""),
+                            ),
+                        )
+                    if src_name in job_ref.pending_sources:
+                        job_ref.pending_sources.remove(src_name)
+                    if src_name not in job_ref.completed_sources:
+                        job_ref.completed_sources.append(src_name)
+                    if not job_ref.pending_sources:
+                        job_ref.done = True
+                        job_ref.finished_at = now_fin
+            finally:
+                with _search_jobs_lock:
+                    _search_release_physical_slot_locked(job_ref.owner_id, slot_epoch)
 
         futs = []
         for src_name, fn in tasks.items():
@@ -8626,6 +8885,7 @@ def create_search_job(q, source="all", owner_id="anon"):
                 futs.append(pool.submit(_run_provider, job, src_name, fn))
             except Exception as e:
                 with _search_jobs_lock:
+                    _search_release_physical_slot_locked(owner_id, slot_epoch)
                     if not job.done and not job.canceled:
                         job.errors[src_name] = _sanitize_public_error(e, query=job.q, default="Search failed")
                         if src_name in job.pending_sources:
@@ -8636,7 +8896,8 @@ def create_search_job(q, source="all", owner_id="anon"):
                             job.done = True
                             job.finished_at = _search_now()
         with _search_jobs_lock:
-            job.futures.extend(futs)
+            if not job.done and not job.canceled:
+                job.futures.extend(futs)
 
     return initial_snap
 
@@ -8671,11 +8932,7 @@ def cancel_search_job(search_id, owner_id="anon"):
             job.done = True
             job.pending_sources = []
             job.finished_at = now
-        for fut in job.futures:
-            try:
-                fut.cancel()
-            except Exception:
-                pass
+        job.futures = []
         return job.snapshot()
 
 
@@ -8933,7 +9190,9 @@ window.addEventListener('hashchange', route);
 // ---------- home ----------
 let _searchReqSeq = 0;
 let _searchPollTimer = null;
-let _activeSearchId = null;
+let _searchDeadlineTimer = null;
+let _searchPollAbort = null;
+let _activeSearchHandle = null; // { id, authKey, deleted }
 let _searchInFlightKey = '';
 let _searchRenderedFp = '';
 let _searchTorboxAsked = new Set();
@@ -8952,19 +9211,45 @@ async function ensureServerInfo() {
   return state.info;
 }
 
-function cancelSearchJobBestEffort(searchId) {
-  if (!searchId) return;
-  api('/api/search/jobs/' + encodeURIComponent(searchId), { method: 'DELETE' }).catch(() => {});
+function cancelSearchJobBestEffort(handle) {
+  if (!handle) return;
+  const obj = typeof handle === 'string' ? { id: handle, authKey: '', deleted: false } : handle;
+  if (!obj.id || obj.deleted) return;
+  obj.deleted = true;
+  const headers = {};
+  if (obj.authKey) headers['X-Reverb-Key'] = obj.authKey;
+  try {
+    fetch('/api/search/jobs/' + encodeURIComponent(obj.id), {
+      method: 'DELETE',
+      headers
+    }).catch(() => {});
+  } catch (e) {}
 }
 
 function stopActiveSearch(sendDelete) {
   clearTimeout(_searchPollTimer);
   _searchPollTimer = null;
+  clearTimeout(_searchDeadlineTimer);
+  _searchDeadlineTimer = null;
   _searchReqSeq++;
   _searchInFlightKey = '';
-  const oldId = _activeSearchId;
-  _activeSearchId = null;
-  if (sendDelete && oldId) cancelSearchJobBestEffort(oldId);
+  const pollAbort = _searchPollAbort;
+  _searchPollAbort = null;
+  if (pollAbort) { try { pollAbort.abort(); } catch (e) {} }
+  const oldHandle = _activeSearchHandle;
+  _activeSearchHandle = null;
+  if (sendDelete && oldHandle) cancelSearchJobBestEffort(oldHandle);
+}
+
+async function _fetchSearchJobPoll(searchId, capturedKey, signal) {
+  const headers = {};
+  if (capturedKey) headers['X-Reverb-Key'] = capturedKey;
+  const opts = { headers };
+  if (signal) opts.signal = signal;
+  const r = await fetch('/api/search/jobs/' + encodeURIComponent(searchId), opts);
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+  return j;
 }
 
 async function renderHome() {
@@ -9112,7 +9397,7 @@ async function doSearch(q) {
   const query = (q !== undefined ? q : (input && input.value) || '').trim();
   if (!query) return;
   const submitKey = query + '|' + state.source;
-  if (_searchInFlightKey === submitKey && _activeSearchId) return;
+  if (_searchInFlightKey && _searchInFlightKey === submitKey) return;
   stopActiveSearch(true);
   const seq = _searchReqSeq;
   state.query = query;
@@ -9124,30 +9409,79 @@ async function doSearch(q) {
   const resultsEl = $('#results');
   if (resultsEl) resultsEl.innerHTML = '<div class="hint">Searching…</div>';
 
+  const deadline = Date.now() + 120000;
+  const postAbortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+
+  const onDeadline = () => {
+    if (seq !== _searchReqSeq || timedOut) return;
+    const rem = deadline - Date.now();
+    if (rem > 50) {
+      _searchDeadlineTimer = setTimeout(onDeadline, rem);
+      return;
+    }
+    timedOut = true;
+    clearTimeout(_searchPollTimer);
+    _searchPollTimer = null;
+    clearTimeout(_searchDeadlineTimer);
+    _searchDeadlineTimer = null;
+    _searchInFlightKey = '';
+    if (postAbortCtrl) { try { postAbortCtrl.abort(); } catch (e) {} }
+    const pollAbort = _searchPollAbort;
+    _searchPollAbort = null;
+    if (pollAbort) { try { pollAbort.abort(); } catch (e) {} }
+    const handle = _activeSearchHandle;
+    _activeSearchHandle = null;
+    if (handle) cancelSearchJobBestEffort(handle);
+    renderSearchSnapshot({
+      books: _searchCurrentBooks,
+      errors: _searchCurrentErrors,
+      pending_sources: [],
+      completed_sources: [],
+      done: true,
+      torbox_badges: false
+    }, query, seq, 'Search timed out after 2 minutes; showing results received so far.');
+    _searchReqSeq++;
+  };
+  _searchDeadlineTimer = setTimeout(onDeadline, 120000);
+
   await ensureServerInfo();
-  if (seq !== _searchReqSeq) return;
+  if (seq !== _searchReqSeq || timedOut) return;
 
   if (!state.progressiveSearch) {
+    clearTimeout(_searchDeadlineTimer);
+    _searchDeadlineTimer = null;
     return runLegacySearch(query, seq);
   }
 
+  const capturedKey = authKey();
   let snap;
   try {
-    const k = authKey();
     const headers = { 'Content-Type': 'application/json' };
-    if (k) headers['X-Reverb-Key'] = k;
-    const r = await fetch('/api/search/jobs', {
+    if (capturedKey) headers['X-Reverb-Key'] = capturedKey;
+    const postOpts = {
       method: 'POST',
       headers,
       body: JSON.stringify({ q: query, source: state.source })
-    });
-    if (seq !== _searchReqSeq) return;
+    };
+    if (postAbortCtrl) postOpts.signal = postAbortCtrl.signal;
+    const r = await fetch('/api/search/jobs', postOpts);
+    const j = await r.json().catch(() => null);
+    if (seq !== _searchReqSeq || timedOut) {
+      if (r.ok && j && j.search_id) {
+        cancelSearchJobBestEffort({ id: j.search_id, authKey: capturedKey, deleted: false });
+      }
+      return;
+    }
     if (r.status === 404 || r.status === 405) {
+      clearTimeout(_searchDeadlineTimer);
+      _searchDeadlineTimer = null;
       state.progressiveSearch = false;
       return runLegacySearch(query, seq);
     }
-    const j = await r.json().catch(() => null);
     if (r.status === 401) {
+      clearTimeout(_searchDeadlineTimer);
+      _searchDeadlineTimer = null;
       const entered = prompt((j && j.error) || 'This Reverb server needs an access key.');
       if (entered && entered.trim()) {
         setAuthKey(entered.trim());
@@ -9161,54 +9495,63 @@ async function doSearch(q) {
     }
     snap = j;
   } catch (e) {
-    if (seq !== _searchReqSeq || !$('#results')) return;
+    if (seq !== _searchReqSeq || timedOut || !$('#results')) return;
+    clearTimeout(_searchDeadlineTimer);
+    _searchDeadlineTimer = null;
     _searchInFlightKey = '';
     $('#results').innerHTML = `<div class="empty"><p>Search failed: ${escapeHtml(e.message)}</p></div>`;
     return;
   }
 
-  if (seq !== _searchReqSeq) {
-    cancelSearchJobBestEffort(snap.search_id);
+  const handle = { id: snap.search_id, authKey: capturedKey, deleted: false };
+  if (seq !== _searchReqSeq || timedOut) {
+    cancelSearchJobBestEffort(handle);
     return;
   }
 
-  _activeSearchId = snap.done ? null : snap.search_id;
-  if (snap.done) _searchInFlightKey = '';
-  renderSearchSnapshot(snap, query, seq, '');
-  if (snap.done) return;
+  if (snap.done) {
+    clearTimeout(_searchDeadlineTimer);
+    _searchDeadlineTimer = null;
+    _activeSearchHandle = null;
+    _searchInFlightKey = '';
+    renderSearchSnapshot(snap, query, seq, '');
+    return;
+  }
 
-  const searchId = snap.search_id;
-  const deadline = Date.now() + 120000;
+  _activeSearchHandle = handle;
+  renderSearchSnapshot(snap, query, seq, '');
+
   const poll = async () => {
-    if (seq !== _searchReqSeq || _activeSearchId !== searchId) return;
+    if (seq !== _searchReqSeq || timedOut || _activeSearchHandle !== handle) return;
     if (Date.now() >= deadline) {
-      _activeSearchId = null;
-      _searchInFlightKey = '';
-      cancelSearchJobBestEffort(searchId);
-      renderSearchSnapshot({
-        books: _searchCurrentBooks,
-        errors: _searchCurrentErrors,
-        pending_sources: [],
-        completed_sources: [],
-        done: true,
-        torbox_badges: false
-      }, query, seq, 'Search timed out after 2 minutes; showing results received so far.');
+      onDeadline();
       return;
     }
+    const pollCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    _searchPollAbort = pollCtrl;
     try {
-      const nextSnap = await api('/api/search/jobs/' + encodeURIComponent(searchId));
-      if (seq !== _searchReqSeq || _activeSearchId !== searchId) return;
+      const nextSnap = await _fetchSearchJobPoll(handle.id, handle.authKey, pollCtrl ? pollCtrl.signal : undefined);
+      if (_searchPollAbort === pollCtrl) _searchPollAbort = null;
+      if (seq !== _searchReqSeq || timedOut || _activeSearchHandle !== handle) return;
       renderSearchSnapshot(nextSnap, query, seq, '');
       if (nextSnap.done) {
-        _activeSearchId = null;
+        clearTimeout(_searchDeadlineTimer);
+        _searchDeadlineTimer = null;
+        _activeSearchHandle = null;
         _searchInFlightKey = '';
         return;
       }
       _searchPollTimer = setTimeout(poll, 500);
     } catch (e) {
-      if (seq !== _searchReqSeq || _activeSearchId !== searchId) return;
-      _activeSearchId = null;
+      if (_searchPollAbort === pollCtrl) _searchPollAbort = null;
+      if (seq !== _searchReqSeq || timedOut || _activeSearchHandle !== handle) return;
+      clearTimeout(_searchPollTimer);
+      _searchPollTimer = null;
+      clearTimeout(_searchDeadlineTimer);
+      _searchDeadlineTimer = null;
+      _activeSearchHandle = null;
       _searchInFlightKey = '';
+      cancelSearchJobBestEffort(handle);
       renderSearchSnapshot({
         books: _searchCurrentBooks,
         errors: _searchCurrentErrors,
@@ -10541,7 +10884,9 @@ class Handler(BaseHTTPRequestHandler):
             prev_scope = _discover_scope_info()
             set_settings(body)
             new_scope = _discover_scope_info()
-            owned_invalidate(mark_discover=(prev_scope["abs_scope"] != new_scope["abs_scope"]))
+            abs_changed = (prev_scope["abs_scope"] != new_scope["abs_scope"])
+            if abs_changed:
+                owned_invalidate(mark_discover=True, clear_index=True)
             if prev_scope["scope_id"] != new_scope["scope_id"]:
                 try:
                     discover_run_due_refreshes(include_default=True)

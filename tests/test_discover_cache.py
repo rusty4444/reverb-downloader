@@ -542,6 +542,267 @@ class DiscoverCacheTests(_HTTPDiscoverMixin, unittest.TestCase):
             self.assertEqual(st9, 200)
             self.assertTrue(all(sh["source"] == "fullaudiobooks" for sh in full_only["shelves"]))
 
+    def test_partial_failure_retries_automatically_after_backoff_before_24h(self):
+        app.set_settings({"sources": {"fullaudiobooks": True, "librivox": True, "goldenaudiobooks": False}})
+        clock = [1700020000.0]
+        full_calls = [0]
+        full_should_fail = [False]
+
+        def full_fn(shelf="popular", genre="", limit=20, refresh=False):
+            full_calls[0] += 1
+            if full_should_fail[0]:
+                raise RuntimeError("fullaudiobooks temporary 503")
+            return [_book("fullaudiobooks", f"fb-{full_calls[0]}-{shelf}", f"Full Gen {full_calls[0]} {shelf}")]
+
+        def lv_fn(shelf="popular", genre="", limit=20, refresh=False):
+            return [_book("librivox", f"lv-{shelf}", f"LV {shelf}")]
+
+        with patch.object(app, "_discover_now", side_effect=lambda: clock[0]), \
+             patch.object(app, "discover_fullaudiobooks", side_effect=full_fn), \
+             patch.object(app, "discover_librivox", side_effect=lv_fn):
+            # Initial healthy snapshot
+            self._req("/api/discover?view=new&source=all")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(full_calls[0], 1)
+
+            # Trigger partial failure (fullaudiobooks fails, librivox succeeds)
+            clock[0] += 10.0
+            full_should_fail[0] = True
+            self._req("/api/discover?view=new&source=all&refresh=1")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(full_calls[0], 2)
+
+            st_p, partial = self._req("/api/discover?view=new&source=all")
+            self.assertEqual(st_p, 200)
+            self.assertIn("fullaudiobooks", partial["errors"])
+            self.assertFalse(partial["cache"]["refreshing"])
+
+            # Still inside backoff (+30s < 60s): no retry storm on GET or scheduler
+            clock[0] += 30.0
+            st_mid, mid = self._req("/api/discover?view=new&source=all")
+            self.assertEqual(st_mid, 200)
+            self.assertFalse(mid["cache"]["refreshing"])
+            self.assertEqual(app.discover_run_due_refreshes(include_default=False), [])
+            self.assertEqual(full_calls[0], 2)
+
+            # Advance past backoff (+35s => total +65s, well under 24h!) -> automatic retry recovers failed provider
+            clock[0] += 35.0
+            full_should_fail[0] = False
+            st_due, due = self._req("/api/discover?view=new&source=all")
+            self.assertEqual(st_due, 200)
+            self.assertTrue(due["cache"]["refreshing"])
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(full_calls[0], 3)
+
+            st_ok, recovered = self._req("/api/discover?view=new&source=all")
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(recovered["errors"], {})
+            self.assertIsNone(recovered["cache"]["last_error"])
+            self.assertIn("Full Gen 3", recovered["shelves"][0]["books"][0]["title"])
+
+            # Also verify scheduler independently retries a partial failure after backoff (<24h)
+            clock[0] += 10.0
+            full_should_fail[0] = True
+            self._req("/api/discover?view=new&source=all&refresh=1")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(full_calls[0], 4)
+
+            clock[0] += 65.0
+            full_should_fail[0] = False
+            sched = app.discover_run_due_refreshes(include_default=False)
+            self.assertEqual(len(sched), 1)
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(full_calls[0], 5)
+            st_ok2, recovered2 = self._req("/api/discover?view=new&source=all")
+            self.assertEqual(st_ok2, 200)
+            self.assertEqual(recovered2["errors"], {})
+
+    def test_repeated_owned_refresh_does_not_postpone_original_24h_catalogue_deadline_and_migrates_legacy(self):
+        clock = [1700030000.0]
+        cat_calls = [0]
+        owned_title = ["Dune"]
+
+        def lv_fn(shelf="popular", genre="", limit=20, refresh=False):
+            if shelf == "popular":
+                cat_calls[0] += 1
+            return [
+                _book("librivox", "b1", "Dune", author="Frank Herbert"),
+                _book("librivox", f"b2-{cat_calls[0]}", f"Catalogue Gen {cat_calls[0]}", author="Isaac Asimov"),
+            ]
+
+        def abs_fn(cfg, method, path, payload=None, timeout=30):
+            return {"results": [{"media": {"metadata": {"title": owned_title[0], "authorName": "Frank Herbert", "seriesName": ""}}}]}
+
+        app.set_settings({
+            "sources": {"librivox": True, "fullaudiobooks": False, "goldenaudiobooks": False},
+            "audiobookshelf": {"enabled": True, "url": "http://abs-age.local", "apiKey": "tok-age", "libraryId": "lib-1"},
+        })
+
+        with patch.object(app, "_discover_now", side_effect=lambda: clock[0]), \
+             patch.object(app, "discover_librivox", side_effect=lv_fn), \
+             patch.object(app, "_abs_request", side_effect=abs_fn):
+            # Initial catalogue build at T0
+            self._req("/api/discover?view=popular&source=librivox")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(cat_calls[0], 1)
+
+            # T0 + 10h: owned invalidation -> owned-only refresh updates updated_at without touching catalogue_updated_at
+            clock[0] += 10 * 3600.0
+            owned_title[0] = "Foundation"
+            app.owned_invalidate()
+            st1, r1 = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st1, 200)
+            self.assertTrue(r1["cache"]["refreshing"])
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(cat_calls[0], 1, "Owned-only refresh must not refetch catalogues")
+
+            # T0 + 20h: another owned invalidation -> still no catalogue fetch
+            clock[0] += 10 * 3600.0
+            owned_title[0] = "Dune"
+            app.owned_invalidate()
+            self._req("/api/discover?view=popular&source=librivox")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(cat_calls[0], 1)
+
+            # Verify response updated_at advanced to ~T0+20h while still fresh at T0+23h59m59s
+            clock[0] = 1700030000.0 + 86399.0
+            st_pre, pre = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_pre, 200)
+            self.assertFalse(pre["cache"]["stale"])
+            self.assertFalse(pre["cache"]["refreshing"])
+            self.assertGreater(pre["cache"]["updated_at"], 1700030000.0 + 19 * 3600.0)
+
+            # T0 + 24h + 1s (only 4h after last owned refresh!) -> original 24h catalogue deadline MUST fire!
+            clock[0] = 1700030000.0 + 86401.0
+            st_due, due = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_due, 200)
+            self.assertTrue(due["cache"]["stale"])
+            self.assertTrue(due["cache"]["refreshing"])
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(cat_calls[0], 2, "Repeated owned refreshes must not postpone 24h catalogue fetch")
+
+            st_gen2, gen2 = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_gen2, 200)
+            titles2 = [b["title"] for b in gen2["shelves"][0]["books"]]
+            self.assertIn("Catalogue Gen 2", titles2)
+
+            # Legacy snapshot migration: strip catalogue_updated_at on disk, reload, verify safe migration
+            snap_files = list((self.cfg_dir / "discover_cache" / "snapshots").glob("*.json"))
+            self.assertEqual(len(snap_files), 1)
+            raw_snap = json.loads(snap_files[0].read_text(encoding="utf-8"))
+            raw_snap.pop("catalogue_updated_at", None)
+            snap_files[0].write_text(json.dumps(raw_snap), encoding="utf-8")
+            app._discover_reset_state(clear_disk=False)
+
+            st_mig, mig = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_mig, 200)
+            self.assertFalse(mig["cache"]["stale"])
+            self.assertFalse(mig["cache"]["refreshing"])
+            self.assertEqual(cat_calls[0], 2)
+
+    def test_full_build_catalogue_succeeds_with_abs_failure_preserves_same_scope_owned_and_retries(self):
+        clock = [1700040000.0]
+        gen = [1]
+        abs_fail = [False]
+        abs_calls = [0]
+        cat_calls = [0]
+
+        def lv_fn(shelf="popular", genre="", limit=20, refresh=False):
+            if shelf == "popular":
+                cat_calls[0] += 1
+            items = [
+                _book("librivox", "b-dune", "Dune", author="Frank Herbert"),
+                _book("librivox", "b-found", "Foundation", author="Isaac Asimov"),
+            ]
+            if gen[0] >= 2:
+                items.append(_book("librivox", "b-hyp", "Hyperion", author="Dan Simmons"))
+            return items
+
+        def abs_fn(cfg, method, path, payload=None, timeout=30):
+            abs_calls[0] += 1
+            if abs_fail[0]:
+                raise RuntimeError("GET https://abs-secret.local/api?token=SECRET_ABS_TOK connection refused")
+            return {"results": [{"media": {"metadata": {"title": "Dune", "authorName": "Frank Herbert", "seriesName": ""}}}]}
+
+        app.set_settings({
+            "sources": {"librivox": True, "fullaudiobooks": False, "goldenaudiobooks": False},
+            "audiobookshelf": {"enabled": True, "url": "http://abs-fail.local", "apiKey": "tok-acct-1", "libraryId": "lib-1"},
+        })
+
+        with patch.object(app, "_discover_now", side_effect=lambda: clock[0]), \
+             patch.object(app, "discover_librivox", side_effect=lv_fn), \
+             patch.object(app, "_abs_request", side_effect=abs_fn):
+            # Initial healthy build hides Dune
+            self._req("/api/discover?view=popular&source=librivox")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            st1, healthy = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st1, 200)
+            self.assertTrue(healthy["owned_checked"])
+            self.assertNotIn("Dune", [b["title"] for b in healthy["shelves"][0]["books"]])
+            self.assertIsNone(healthy["cache"]["last_error"])
+
+            # Next day full refresh: catalogue succeeds with Gen 2 (adds Hyperion), ABS fails!
+            clock[0] += 86401.0
+            gen[0] = 2
+            abs_fail[0] = True
+            st_trig, _ = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_trig, 200)
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            abs_calls_after_fail = abs_calls[0]
+            cat_calls_after_fail = cat_calls[0]
+
+            st2, after_abs_fail = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st2, 200)
+            titles2 = [b["title"] for b in after_abs_fail["shelves"][0]["books"]]
+            # Healthy catalogue update accepted (Hyperion present), AND Dune stays hidden (same-scope owned preserved)!
+            self.assertIn("Hyperion", titles2)
+            self.assertIn("Foundation", titles2)
+            self.assertNotIn("Dune", titles2, "Owned book must not silently reappear on ABS failure")
+            self.assertTrue(after_abs_fail["owned_checked"])
+            self.assertTrue(after_abs_fail["cache"]["stale"])
+            self.assertFalse(after_abs_fail["cache"]["refreshing"])
+            self.assertIsNotNone(after_abs_fail["cache"]["last_error"])
+            self.assertIn("Audiobookshelf", after_abs_fail["cache"]["last_error"])
+            for leaked in ("https://", "abs-secret.local", "SECRET_ABS_TOK", "token="):
+                self.assertNotIn(leaked, after_abs_fail["cache"]["last_error"])
+
+            # Within backoff (+30s): no ABS retry storm
+            clock[0] += 30.0
+            st_mid, mid = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_mid, 200)
+            self.assertFalse(mid["cache"]["refreshing"])
+            self.assertEqual(abs_calls[0], abs_calls_after_fail)
+
+            # Past backoff (+35s, <24h) and ABS recovers -> bounded owned-only retry runs (no catalogue refetch!)
+            clock[0] += 35.0
+            abs_fail[0] = False
+            st_retry, retrying = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_retry, 200)
+            self.assertTrue(retrying["cache"]["refreshing"])
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            self.assertEqual(cat_calls[0], cat_calls_after_fail, "ABS recovery should use owned-only retry")
+            self.assertGreater(abs_calls[0], abs_calls_after_fail)
+
+            st_rec, rec = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_rec, 200)
+            self.assertFalse(rec["cache"]["stale"])
+            self.assertIsNone(rec["cache"]["last_error"])
+            self.assertNotIn("Dune", [b["title"] for b in rec["shelves"][0]["books"]])
+
+            # Token rotation on SAME URL/library + ABS failure -> MUST NOT fallback to old account hiding!
+            abs_fail[0] = True
+            app.set_settings({
+                "audiobookshelf": {"enabled": True, "url": "http://abs-fail.local", "apiKey": "tok-acct-2", "libraryId": "lib-1"},
+            })
+            self._req("/api/discover?view=popular&source=librivox")
+            self.assertTrue(app.discover_wait_inflight(timeout=5.0))
+            st_rot, rot = self._req("/api/discover?view=popular&source=librivox")
+            self.assertEqual(st_rot, 200)
+            self.assertFalse(rot["owned_checked"])
+            self.assertIn("Dune", [b["title"] for b in rot["shelves"][0]["books"]], "Must not inherit prior account hiding")
+            self.assertIsNotNone(rot["cache"]["last_error"])
+            self.assertTrue(rot["cache"]["stale"])
+
 
 if __name__ == "__main__":
     unittest.main()
