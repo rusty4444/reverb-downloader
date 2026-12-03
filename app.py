@@ -54,7 +54,7 @@ from pathlib import Path
 # Config
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "0.5.3"
+APP_VERSION = "0.5.4"
 APP_NAME = "Reverb"
 DEFAULT_PORT = int(os.environ.get("PORT", "8788"))
 
@@ -212,6 +212,52 @@ def _safe_err_text(err):
         flags=re.I,
     )
     return text
+
+
+_PUBLIC_ERR_URL_RE = re.compile(r"(?:https?|ftp)://[^\s'\"<>]+|magnet:\?[^\s'\"<>]+", re.I)
+_PUBLIC_ERR_CRED_RE = re.compile(
+    r"\b(?:bearer\s+[A-Za-z0-9._~+/=-]+|rvb_[A-Za-z0-9_-]+|"
+    r"(?:api[_-]?key|token|secret|password|passwd|auth|sig|signature)\s*[:=]\s*[^\s,;'\"]+)",
+    re.I,
+)
+_PUBLIC_ERR_PATH_RE = re.compile(
+    r"(?:(?:[A-Za-z]:\\|/(?:Users|Volumes|home|root|var|tmp|etc|opt|data|share|srv|mnt|private)/)[^\s'\"<>:,;)]+)"
+)
+
+
+def _sanitize_public_error(err, *, query="", default="Upstream unavailable"):
+    """Return a concise, safe error string without URLs, paths, credentials, or search queries."""
+    if isinstance(err, urllib.error.HTTPError):
+        return f"Upstream returned HTTP {err.code}"
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return "Request timed out"
+    if isinstance(err, urllib.error.URLError):
+        reason = getattr(err, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return "Request timed out"
+        if isinstance(reason, socket.gaierror):
+            return "Could not resolve catalogue host"
+        raw = str(reason or "Could not reach catalogue")
+    elif isinstance(err, ConnectionError):
+        return "Connection failed"
+    else:
+        raw = str(err or "")
+    text = _safe_err_text(raw)
+    if query:
+        q = str(query).strip()
+        if len(q) >= 2:
+            text = re.sub(re.escape(q), "", text, flags=re.I)
+            q_enc = urllib.parse.quote(q)
+            if q_enc != q:
+                text = re.sub(re.escape(q_enc), "", text, flags=re.I)
+    text = _PUBLIC_ERR_URL_RE.sub("", text)
+    text = _PUBLIC_ERR_CRED_RE.sub("", text)
+    text = _PUBLIC_ERR_PATH_RE.sub("", text)
+    text = re.sub(r"[^\s@:/]+:[^\s@:/]+@[^\s]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" :;,-")
+    if not text or len(text) < 3:
+        return default
+    return text[:160]
 
 
 def _read_json(path):
@@ -1115,7 +1161,10 @@ def create_access_key(name):
 def revoke_access_key(id):
     with db_connect() as db:
         cur = db.execute("DELETE FROM access_keys WHERE id=?", (str(id),))
-        return cur.rowcount > 0
+        revoked = cur.rowcount > 0
+    if revoked:
+        _search_jobs_revoke_owner("key:" + str(id))
+    return revoked
 
 
 def check_access_key(key):
@@ -2099,32 +2148,31 @@ def discover_librivox(shelf="popular", genre="", limit=20, refresh=False):
 
 
 def get_discover_genres(source="all", refresh=False):
-    if source == "fullaudiobooks":
+    source = (str(source or "all").strip().lower() or "all")
+    if source in ("fullaudiobooks", "goldenaudiobooks"):
+        now = _discover_now()
+        if not refresh:
+            cached = _discover_genres_disk_get(source, now)
+            if cached:
+                return cached
         try:
-            cats = _fullaudiobooks_categories(refresh=refresh)
-            if cats:
-                return [{"name": c["name"], "count": c["count"]} for c in cats]
+            if source == "fullaudiobooks":
+                cats = _fullaudiobooks_categories(refresh=refresh)
+                out = [{"name": c["name"], "count": c["count"]} for c in cats] if cats else []
+            else:
+                cats = [c for c in _goldenaudiobooks_categories(refresh=refresh) if not c.get("hidden")]
+                out = [{"name": c["name"], "count": c["count"]} for c in cats[:30]] if cats else []
+            if out:
+                _discover_genres_disk_set(source, out, now)
+                return out
         except Exception:
-            pass
-    elif source == "goldenaudiobooks":
-        try:
-            cats = [c for c in _goldenaudiobooks_categories(refresh=refresh) if not c.get("hidden")]
-            if cats:
-                return [{"name": c["name"], "count": c["count"]} for c in cats[:30]]
-        except Exception:
-            pass
+            stale = _discover_genres_disk_get(source, now, allow_stale=True)
+            if stale:
+                return stale
     return [{"name": g["name"]} for g in DISCOVER_GENRES]
 
 
-def build_discover_response(view="overview", source="all", genre="", limit=None, refresh=False, show_owned=False):
-    if refresh:
-        _discover_cache_clear()
-    s = get_settings()
-    src_cfg = s.get("sources") or {}
-    enabled = [
-        name for name in ("fullaudiobooks", "goldenaudiobooks", "librivox")
-        if src_cfg.get(name, True)
-    ]
+def _discover_shelf_specs(view, source, genre, limit, enabled):
     if source and source != "all":
         active = [source] if source in ("fullaudiobooks", "goldenaudiobooks", "librivox") else []
     else:
@@ -2180,6 +2228,19 @@ def build_discover_response(view="overview", source="all", genre="", limit=None,
             shelf_specs.append(("golden-genre", f"{g} on Golden Audiobooks", "Category picks", "goldenaudiobooks", "popular", g, per_shelf))
         if "librivox" in active:
             shelf_specs.append(("librivox-genre", f"{g} on LibriVox", "Most downloaded in subject", "librivox", "popular", g, per_shelf))
+    return active, shelf_specs
+
+
+def build_discover_response(view="overview", source="all", genre="", limit=None, refresh=False, show_owned=False):
+    if refresh:
+        _discover_cache_clear()
+    s = get_settings()
+    src_cfg = s.get("sources") or {}
+    enabled = [
+        name for name in ("fullaudiobooks", "goldenaudiobooks", "librivox")
+        if src_cfg.get(name, True)
+    ]
+    _, shelf_specs = _discover_shelf_specs(view, source, genre, limit, enabled)
 
     owned = owned_index()
     hidden = [0]
@@ -2227,7 +2288,7 @@ def build_discover_response(view="overview", source="all", genre="", limit=None,
                     if res["books"]:
                         shelves.append(res)
                 except Exception as e:
-                    errors[spec[3]] = str(e)[:200]
+                    errors[spec[3]] = _sanitize_public_error(e)
 
     return {
         "view": view,
@@ -2240,6 +2301,854 @@ def build_discover_response(view="overview", source="all", genre="", limit=None,
         "owned_hidden": hidden[0],
         "owned_checked": bool(owned),
     }
+
+
+# ---------------------------------------------------------------------------
+# Durable daily Discover cache (atomic snapshots, stale-while-refresh, prewarm)
+# ---------------------------------------------------------------------------
+
+DISCOVER_SNAPSHOT_TTL = 24 * 3600  # 24 hours
+DISCOVER_RETRY_BASE = 60.0
+DISCOVER_RETRY_MAX = 3600.0
+DISCOVER_MAX_SNAPSHOTS = 48
+DISCOVER_MAX_RECORDS = 1200
+DISCOVER_SCHEDULER_TICK = 60.0
+DISCOVER_OBSERVED_MAX_AGE = 7 * 24 * 3600
+DISCOVER_OBSERVED_PREWARM_CAP = 10
+DISCOVER_POOL_WORKERS = 2
+
+_discover_store_lock = threading.RLock()
+_discover_entries = {}       # key -> entry dict
+_discover_records = {}       # "source:source_id" -> {"record": dict, "at": float}
+_discover_inflight = {}      # key -> {"mode": "full"|"owned", "rerun_full": bool, "done_ev": Event}
+_discover_loaded_dir = None
+_discover_pool = None
+_discover_pool_lock = threading.Lock()
+_discover_sched_stop = threading.Event()
+_discover_sched_thread = None
+
+
+def _discover_now():
+    return time.time()
+
+
+def _discover_cache_dir():
+    return CONFIG_DIR / "discover_cache"
+
+
+def _discover_snapshots_dir():
+    return _discover_cache_dir() / "snapshots"
+
+
+def _discover_records_path():
+    return _discover_cache_dir() / "records.json"
+
+
+def _discover_genres_path():
+    return _discover_cache_dir() / "genres.json"
+
+
+def _get_discover_pool():
+    global _discover_pool
+    with _discover_pool_lock:
+        if _discover_pool is None:
+            _discover_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=DISCOVER_POOL_WORKERS,
+                thread_name_prefix="reverb-discover",
+            )
+        return _discover_pool
+
+
+def _discover_genres_disk_get(source, now, allow_stale=False):
+    p = _discover_genres_path()
+    try:
+        if not p.exists():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            p.unlink(missing_ok=True)
+            return None
+        entry = data.get(source)
+        if not isinstance(entry, dict) or not isinstance(entry.get("genres"), list):
+            return None
+        updated_at = float(entry.get("updated_at") or 0.0)
+        if allow_stale or (now - updated_at) < DISCOVER_SNAPSHOT_TTL:
+            return entry["genres"]
+    except Exception:
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return None
+
+
+def _discover_genres_disk_set(source, genres, now):
+    p = _discover_genres_path()
+    with _discover_store_lock:
+        data = {}
+        try:
+            if p.exists():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data = raw
+        except Exception:
+            data = {}
+        data[source] = {"updated_at": round(float(now), 3), "genres": genres}
+        try:
+            _write_json_atomic(p, data)
+        except Exception as e:
+            logging.warning("Could not persist discover genres cache: %s", e)
+
+
+def _discover_scope_info(settings=None):
+    s = settings if settings is not None else get_settings()
+    src_cfg = s.get("sources") or {}
+    enabled = [
+        name for name in ("fullaudiobooks", "goldenaudiobooks", "librivox")
+        if src_cfg.get(name, True)
+    ]
+    abs_cfg = s.get("audiobookshelf") or {}
+    abs_enabled = bool(abs_cfg.get("enabled") and abs_cfg.get("url") and abs_cfg.get("apiKey"))
+    if abs_enabled:
+        key_hash = hashlib.sha256(str(abs_cfg.get("apiKey") or "").encode("utf-8", "replace")).hexdigest()[:16]
+        raw_abs = "%s|%s|%s" % (
+            str(abs_cfg.get("url") or "").strip().rstrip("/"),
+            str(abs_cfg.get("libraryId") or "").strip(),
+            key_hash,
+        )
+        abs_scope = hashlib.sha256(raw_abs.encode("utf-8")).hexdigest()[:16]
+    else:
+        abs_scope = "none"
+    sources_scope = ",".join(enabled)
+    scope_id = hashlib.sha256(f"v1|{sources_scope}|{abs_scope}".encode("utf-8")).hexdigest()[:16]
+    return {
+        "scope_id": scope_id,
+        "enabled": enabled,
+        "abs_enabled": abs_enabled,
+        "abs_scope": abs_scope,
+        "irc_enabled": bool(src_cfg.get("irc", True)),
+    }
+
+
+def _discover_normalize_params(view="overview", source="all", genre="", limit=None):
+    view = str(view or "overview").strip().lower() or "overview"
+    if view not in ("overview", "popular", "new", "trending", "genre"):
+        view = "overview"
+    source = str(source or "all").strip().lower() or "all"
+    genre = str(genre or "").strip() if view == "genre" else ""
+    if view == "genre" and not genre:
+        genre = "Fantasy"
+    if limit is not None:
+        try:
+            limit = max(4, min(48, int(limit)))
+        except (TypeError, ValueError):
+            limit = None
+    return view, source, genre, limit
+
+
+def _discover_entry_key(scope_id, view, source, genre, limit):
+    raw = f"{scope_id}|{view}|{source}|{genre.lower()}|{'' if limit is None else int(limit)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _discover_clean_book_for_store(b):
+    out = {k: v for k, v in b.items() if k not in ("_in_library", "in_library")}
+    return out
+
+
+def _discover_record_key(source, source_id):
+    return f"{str(source or '').strip()}:{str(source_id or '').strip()}"
+
+
+def _discover_validate_entry(data):
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        return False
+    if not isinstance(data.get("key"), str) or not re.match(r"^[a-f0-9]{16,32}$", data["key"]):
+        return False
+    if not isinstance(data.get("scope_id"), str) or not isinstance(data.get("variant"), dict):
+        return False
+    if not isinstance(data.get("raw_shelves"), list):
+        return False
+    if data.get("updated_at") is not None and not isinstance(data.get("updated_at"), (int, float)):
+        return False
+    if not isinstance(data.get("errors") or {}, dict):
+        return False
+    return True
+
+
+def _discover_index_books_locked(raw_shelves, now):
+    changed = False
+    for sh in raw_shelves or []:
+        if not isinstance(sh, dict):
+            continue
+        for b in sh.get("books") or []:
+            if not isinstance(b, dict):
+                continue
+            src = str(b.get("source") or "").strip()
+            sid = str(b.get("source_id") or "").strip()
+            if not src or not sid:
+                continue
+            clean = _discover_clean_book_for_store(b)
+            if not is_audiobook_candidate(clean):
+                continue
+            _discover_records[_discover_record_key(src, sid)] = {
+                "at": round(float(now), 3),
+                "record": clean,
+            }
+            changed = True
+    if len(_discover_records) > DISCOVER_MAX_RECORDS:
+        overflow = len(_discover_records) - DISCOVER_MAX_RECORDS
+        oldest = sorted(_discover_records.items(), key=lambda kv: float((kv[1] or {}).get("at") or 0.0))[:overflow]
+        for k, _ in oldest:
+            _discover_records.pop(k, None)
+        changed = True
+    return changed
+
+
+def _discover_persist_records_locked():
+    try:
+        payload = {"schema": 1, "records": _discover_records}
+        _write_json_atomic(_discover_records_path(), payload)
+    except Exception as e:
+        logging.warning("Could not persist discover book records: %s", e)
+
+
+def _discover_persist_entry_locked(entry):
+    sdir = _discover_snapshots_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    path = sdir / f"{entry['key']}.json"
+    try:
+        _write_json_atomic(path, entry)
+    except Exception as e:
+        logging.warning("Could not persist discover snapshot %s: %s", entry.get("key"), e)
+    # Enforce bounded retention on memory and disk
+    if len(_discover_entries) > DISCOVER_MAX_SNAPSHOTS:
+        overflow = len(_discover_entries) - DISCOVER_MAX_SNAPSHOTS
+        evictable = [
+            (k, e) for k, e in _discover_entries.items()
+            if k != entry["key"] and k not in _discover_inflight
+        ]
+        evictable.sort(key=lambda kv: float((kv[1] or {}).get("last_accessed_at") or (kv[1] or {}).get("updated_at") or 0.0))
+        for k, _ in evictable[:overflow]:
+            _discover_entries.pop(k, None)
+            try:
+                (sdir / f"{k}.json").unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _discover_ensure_loaded():
+    global _discover_loaded_dir
+    target_dir = str(CONFIG_DIR.resolve())
+    with _discover_store_lock:
+        if _discover_loaded_dir == target_dir:
+            return
+        _discover_entries.clear()
+        _discover_records.clear()
+        _discover_loaded_dir = target_dir
+        sdir = _discover_snapshots_dir()
+        if sdir.is_dir():
+            for p in sorted(sdir.glob("*.json")):
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    if not _discover_validate_entry(raw):
+                        raise ValueError("invalid discover snapshot schema")
+                    if raw["key"] != p.stem:
+                        raise ValueError("discover snapshot key mismatch")
+                    _discover_entries[raw["key"]] = raw
+                except Exception as e:
+                    logging.warning("Ignoring corrupt discover cache file %s: %s", p.name, e)
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            # Enforce bounded retention if disk has more than max
+            if len(_discover_entries) > DISCOVER_MAX_SNAPSHOTS:
+                overflow = len(_discover_entries) - DISCOVER_MAX_SNAPSHOTS
+                oldest = sorted(
+                    _discover_entries.items(),
+                    key=lambda kv: float((kv[1] or {}).get("last_accessed_at") or (kv[1] or {}).get("updated_at") or 0.0),
+                )[:overflow]
+                for k, _ in oldest:
+                    _discover_entries.pop(k, None)
+                    try:
+                        (sdir / f"{k}.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        # Load persisted discover book records (recover gracefully from corrupt file)
+        rpath = _discover_records_path()
+        records_corrupt = False
+        if rpath.exists():
+            try:
+                raw_rec = json.loads(rpath.read_text(encoding="utf-8"))
+                recs = raw_rec.get("records") if isinstance(raw_rec, dict) else None
+                if not isinstance(recs, dict):
+                    raise ValueError("invalid discover records schema")
+                for k, v in recs.items():
+                    if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("record"), dict):
+                        _discover_records[k] = v
+            except Exception as e:
+                logging.warning("Resetting corrupt discover records cache: %s", e)
+                records_corrupt = True
+                try:
+                    rpath.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        # Backfill records from any valid loaded snapshots (e.g. if records.json was missing or corrupt)
+        rebuilt = False
+        for entry in _discover_entries.values():
+            ts = float(entry.get("updated_at") or entry.get("last_accessed_at") or 0.0)
+            for sh in entry.get("raw_shelves") or []:
+                for b in (sh.get("books") or []):
+                    if not isinstance(b, dict):
+                        continue
+                    rk = _discover_record_key(b.get("source"), b.get("source_id"))
+                    if rk not in _discover_records:
+                        clean = _discover_clean_book_for_store(b)
+                        if clean.get("source") and clean.get("source_id") and is_audiobook_candidate(clean):
+                            _discover_records[rk] = {"at": ts, "record": clean}
+                            rebuilt = True
+        if (rebuilt or records_corrupt) and _discover_records:
+            _discover_persist_records_locked()
+
+
+def _discover_reset_state(clear_disk=False):
+    """Clear in-memory discover cache state (used in tests to simulate restart)."""
+    global _discover_loaded_dir
+    with _discover_store_lock:
+        _discover_entries.clear()
+        _discover_records.clear()
+        _discover_inflight.clear()
+        _discover_loaded_dir = None
+    _discover_cache_clear()
+    if clear_disk:
+        shutil.rmtree(_discover_cache_dir(), ignore_errors=True)
+
+
+def _discover_record_get(source, id):
+    """Lookup a persisted Discover book record by (source, id) across restarts."""
+    _discover_ensure_loaded()
+    rk = _discover_record_key(source, id)
+    with _discover_store_lock:
+        item = _discover_records.get(rk)
+        if isinstance(item, dict) and isinstance(item.get("record"), dict):
+            return dict(item["record"])
+    return None
+
+
+def _discover_next_updated_at(prev_updated_at, now):
+    now_f = round(float(now), 3)
+    if prev_updated_at is not None:
+        prev_f = round(float(prev_updated_at), 3)
+        if now_f <= prev_f:
+            return round(prev_f + 0.001, 3)
+    return now_f
+
+
+def _discover_error_summary(errors):
+    if not errors:
+        return None
+    parts = []
+    for src, msg in errors.items():
+        label = _SOURCE_LABELS.get(src, src)
+        clean = _sanitize_public_error(msg)
+        parts.append(f"{label}: {clean}")
+    return "; ".join(parts)[:240]
+
+
+def _discover_call_owned_index(refresh=False):
+    try:
+        return owned_index(refresh=refresh)
+    except TypeError:
+        return owned_index()
+
+
+def _discover_peek_fresh_mem_owned(scope_info, updated_at):
+    """Return in-memory owned index without any network call if fresh and newer than snapshot."""
+    if not scope_info.get("abs_enabled"):
+        return None
+    cfg = get_settings().get("audiobookshelf") or {}
+    key = "%s|%s" % (cfg.get("url"), cfg.get("libraryId") or "")
+    now = _discover_now()
+    with _owned_lock:
+        c = _owned_cache
+        if c["index"] is not None and c["key"] == key and c["at"] > 0:
+            if (now - c["at"]) < _OWNED_TTL and (updated_at is None or c["at"] >= float(updated_at)):
+                return c["index"]
+    return None
+
+
+def _discover_project_response(entry, view, source, genre, scope_info, show_owned, now, is_refreshing):
+    has_good = bool(entry and entry.get("updated_at") is not None)
+    updated_at = entry.get("updated_at") if has_good else None
+    age_stale = (not has_good) or ((now - float(updated_at)) >= DISCOVER_SNAPSHOT_TTL)
+    owned_stale = bool(entry and entry.get("owned_stale"))
+    is_stale = age_stale or owned_stale
+
+    raw_shelves = (entry.get("raw_shelves") or []) if entry else []
+    mem_owned = _discover_peek_fresh_mem_owned(scope_info, updated_at) if has_good else None
+    owned_checked = True if mem_owned is not None else bool(entry and entry.get("owned_checked"))
+
+    visible_shelves = []
+    hidden_count = 0
+    for sh in raw_shelves:
+        if not isinstance(sh, dict):
+            continue
+        lim = int(sh.get("limit") or 14)
+        raw_books = sh.get("books") or []
+        if mem_owned is not None:
+            flags = [bool(is_owned(b, mem_owned)) for b in raw_books]
+        else:
+            flags = [bool(b.get("_in_library")) for b in raw_books]
+        if owned_checked and show_owned:
+            books = [
+                {**_discover_clean_book_for_store(b), "in_library": mine}
+                for b, mine in zip(raw_books[:lim], flags[:lim])
+            ]
+            hidden_count += sum(1 for b in books if b["in_library"])
+        elif owned_checked:
+            hidden_count += sum(1 for mine in flags[:lim] if mine)
+            books = [
+                _discover_clean_book_for_store(b)
+                for b, mine in zip(raw_books, flags)
+                if not mine
+            ][:lim]
+        else:
+            books = [_discover_clean_book_for_store(b) for b in raw_books[:lim]]
+        if books:
+            visible_shelves.append({
+                "id": sh.get("id", ""),
+                "title": sh.get("title", ""),
+                "subtitle": sh.get("subtitle", ""),
+                "source": sh.get("source", ""),
+                "view": sh.get("view", ""),
+                "genre": sh.get("genre", ""),
+                "books": books,
+            })
+
+    return {
+        "view": view,
+        "source": source,
+        "genre": genre if view == "genre" else "",
+        "enabled_sources": list(scope_info["enabled"]),
+        "irc_enabled": bool(scope_info["irc_enabled"]),
+        "shelves": visible_shelves,
+        "errors": dict((entry or {}).get("errors") or {}),
+        "owned_hidden": hidden_count,
+        "owned_checked": owned_checked,
+        "cache": {
+            "updated_at": updated_at,
+            "refreshing": bool(is_refreshing),
+            "stale": bool(is_stale),
+            "last_error": (entry or {}).get("last_error"),
+        },
+    }
+
+
+def _discover_run_refresh_job(key, scope_info, view, source, genre, limit, mode="full", force_upstream=False):
+    try:
+        while True:
+            _discover_execute_build(key, scope_info, view, source, genre, limit, mode=mode, force_upstream=force_upstream)
+            with _discover_store_lock:
+                inflight = _discover_inflight.get(key)
+                if inflight and inflight.get("rerun_full"):
+                    inflight["rerun_full"] = False
+                    inflight["mode"] = "full"
+                    mode = "full"
+                    force_upstream = True
+                    continue
+                if inflight:
+                    _discover_inflight.pop(key, None)
+                    inflight["done_ev"].set()
+                break
+    except Exception as e:
+        logging.warning("Discover background refresh error: %s", _sanitize_public_error(e))
+        with _discover_store_lock:
+            inflight = _discover_inflight.pop(key, None)
+            if inflight:
+                inflight["done_ev"].set()
+
+
+def _discover_execute_build(key, scope_info, view, source, genre, limit, mode="full", force_upstream=False):
+    now = _discover_now()
+    with _discover_store_lock:
+        prev = dict(_discover_entries.get(key) or {})
+    prev_updated_at = prev.get("updated_at")
+    has_prev_good = prev_updated_at is not None
+
+    # Fast owned-only re-annotation path (catalogues still fresh, only library/ABS ownership changed)
+    if mode == "owned" and has_prev_good and isinstance(prev.get("raw_shelves"), list):
+        try:
+            owned = _discover_call_owned_index(refresh=True) if scope_info.get("abs_enabled") else None
+        except Exception as e:
+            owned = None
+            err_msg = _sanitize_public_error(e, default="Audiobookshelf unavailable")
+        else:
+            err_msg = "Audiobookshelf unavailable" if (scope_info.get("abs_enabled") and owned is None) else None
+
+        now_done = _discover_now()
+        with _discover_store_lock:
+            cur = dict(_discover_entries.get(key) or prev)
+            if scope_info.get("abs_enabled") and owned is None:
+                fails = int(cur.get("consecutive_failures") or 0) + 1
+                backoff = min(DISCOVER_RETRY_MAX, DISCOVER_RETRY_BASE * (2 ** (fails - 1)))
+                cur["consecutive_failures"] = fails
+                cur["next_retry_at"] = round(now_done + backoff, 3)
+                cur["last_error"] = err_msg or "Audiobookshelf unavailable"
+            else:
+                updated_shelves = []
+                for sh in cur.get("raw_shelves") or []:
+                    if not isinstance(sh, dict):
+                        continue
+                    new_books = []
+                    for b in sh.get("books") or []:
+                        if not isinstance(b, dict):
+                            continue
+                        nb = dict(b)
+                        nb["_in_library"] = bool(is_owned(nb, owned)) if owned else False
+                        new_books.append(nb)
+                    updated_shelves.append({**sh, "books": new_books})
+                cur["raw_shelves"] = updated_shelves
+                cur["owned_checked"] = bool(owned)
+                cur["owned_stale"] = False
+                cur["updated_at"] = _discover_next_updated_at(cur.get("updated_at"), now_done)
+                cur["consecutive_failures"] = 0
+                cur["next_retry_at"] = 0.0
+                if not cur.get("errors"):
+                    cur["last_error"] = None
+            _discover_entries[key] = cur
+            _discover_persist_entry_locked(cur)
+        return
+
+    # Full rebuild from enabled catalogues
+    if force_upstream:
+        _discover_cache_clear()
+
+    _, shelf_specs = _discover_shelf_specs(view, source, genre, limit, scope_info["enabled"])
+    owned = None
+    try:
+        owned = _discover_call_owned_index(refresh=force_upstream)
+    except Exception:
+        owned = None
+
+    def _run_spec(spec):
+        sid, title, subtitle, src, sh, g, lim = spec
+        want = min(48, lim + 12) if (owned or scope_info.get("abs_enabled")) else lim
+        if src == "fullaudiobooks":
+            books = discover_fullaudiobooks(sh, g, want, refresh=force_upstream)
+        elif src == "goldenaudiobooks":
+            books = discover_goldenaudiobooks(sh, g, want, refresh=force_upstream)
+        elif src == "librivox":
+            books = discover_librivox(sh, g, want, refresh=force_upstream)
+        else:
+            books = []
+        raw_books = []
+        for b in books:
+            if not is_audiobook_candidate(b):
+                continue
+            nb = _discover_clean_book_for_store(b)
+            nb["_in_library"] = bool(is_owned(nb, owned)) if owned else False
+            raw_books.append(nb)
+        return {
+            "id": sid,
+            "title": title,
+            "subtitle": subtitle,
+            "source": src,
+            "view": sh,
+            "genre": g,
+            "limit": lim,
+            "books": raw_books,
+        }
+
+    spec_results = {}
+    errors = {}
+    succeeded_specs = 0
+    failed_specs = 0
+
+    if shelf_specs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(shelf_specs))) as pool:
+            futs = [(spec, pool.submit(_run_spec, spec)) for spec in shelf_specs]
+            for spec, fut in futs:
+                sid = spec[0]
+                src = spec[3]
+                try:
+                    spec_results[sid] = fut.result()
+                    succeeded_specs += 1
+                except Exception as e:
+                    failed_specs += 1
+                    errors[src] = _sanitize_public_error(e)
+
+    prev_shelves_by_id = {}
+    if has_prev_good:
+        for sh in prev.get("raw_shelves") or []:
+            if isinstance(sh, dict) and sh.get("id"):
+                prev_shelves_by_id[sh["id"]] = sh
+
+    merged_shelves = []
+    for spec in shelf_specs:
+        sid = spec[0]
+        if sid in spec_results:
+            if spec_results[sid]["books"]:
+                merged_shelves.append(spec_results[sid])
+        elif sid in prev_shelves_by_id:
+            # Partial failure: preserve last-good shelf for the failed source
+            merged_shelves.append(prev_shelves_by_id[sid])
+
+    now_done = _discover_now()
+    err_summary = _discover_error_summary(errors)
+
+    with _discover_store_lock:
+        cur = dict(_discover_entries.get(key) or prev)
+        cur.setdefault("schema", 1)
+        cur["key"] = key
+        cur["scope_id"] = scope_info["scope_id"]
+        cur["abs_scope"] = scope_info["abs_scope"]
+        cur["enabled_sources"] = list(scope_info["enabled"])
+        cur["variant"] = {"view": view, "source": source, "genre": genre if view == "genre" else "", "limit": limit}
+        cur["last_accessed_at"] = max(float(cur.get("last_accessed_at") or 0.0), round(float(now), 3))
+
+        if failed_specs > 0 and succeeded_specs == 0:
+            # Total failure: NEVER replace last-good shelves or claim valid empty state
+            fails = int(cur.get("consecutive_failures") or 0) + 1
+            backoff = min(DISCOVER_RETRY_MAX, DISCOVER_RETRY_BASE * (2 ** (fails - 1)))
+            cur["consecutive_failures"] = fails
+            cur["next_retry_at"] = round(now_done + backoff, 3)
+            cur["errors"] = errors
+            cur["last_error"] = err_summary or "Catalogue unavailable"
+            if not has_prev_good:
+                cur["raw_shelves"] = []
+                cur["updated_at"] = None
+                cur["owned_checked"] = False
+            _discover_entries[key] = cur
+            _discover_persist_entry_locked(cur)
+            return
+
+        if failed_specs > 0 and succeeded_specs > 0:
+            # Partial failure: keep merged shelves (fresh + retained last-good), surface errors honestly
+            fails = int(cur.get("consecutive_failures") or 0) + 1
+            backoff = min(DISCOVER_RETRY_MAX, DISCOVER_RETRY_BASE * (2 ** (fails - 1)))
+            cur["raw_shelves"] = merged_shelves
+            cur["errors"] = errors
+            cur["last_error"] = err_summary
+            cur["consecutive_failures"] = fails
+            cur["next_retry_at"] = round(now_done + backoff, 3)
+            cur["owned_checked"] = bool(owned) if owned is not None else bool(cur.get("owned_checked"))
+            cur["owned_stale"] = False
+            cur["updated_at"] = _discover_next_updated_at(cur.get("updated_at"), now_done)
+            _discover_entries[key] = cur
+            rec_changed = _discover_index_books_locked(merged_shelves, now_done)
+            _discover_persist_entry_locked(cur)
+            if rec_changed:
+                _discover_persist_records_locked()
+            return
+
+        # Complete success (zero failed specs)
+        cur["raw_shelves"] = merged_shelves
+        cur["errors"] = {}
+        cur["last_error"] = None
+        cur["consecutive_failures"] = 0
+        cur["next_retry_at"] = 0.0
+        cur["owned_checked"] = bool(owned)
+        cur["owned_stale"] = False
+        cur["updated_at"] = _discover_next_updated_at(cur.get("updated_at"), now_done)
+        _discover_entries[key] = cur
+        rec_changed = _discover_index_books_locked(merged_shelves, now_done)
+        _discover_persist_entry_locked(cur)
+        if rec_changed:
+            _discover_persist_records_locked()
+
+
+def _discover_schedule_refresh_locked(key, scope_info, view, source, genre, limit, mode="full", force_upstream=False):
+    existing = _discover_inflight.get(key)
+    if existing:
+        if mode == "full" and existing.get("mode") != "full":
+            existing["rerun_full"] = True
+        return False
+    done_ev = threading.Event()
+    _discover_inflight[key] = {"mode": mode, "rerun_full": False, "done_ev": done_ev}
+    pool = _get_discover_pool()
+    try:
+        pool.submit(
+            _discover_run_refresh_job,
+            key, scope_info, view, source, genre, limit, mode, force_upstream,
+        )
+    except Exception:
+        _discover_inflight.pop(key, None)
+        done_ev.set()
+        raise
+    return True
+
+
+def get_discover_response(view="overview", source="all", genre="", limit=None, refresh=False, show_owned=False):
+    """Serve Discover immediately from durable cache; schedule background builds when cold/stale/refresh."""
+    _discover_ensure_loaded()
+    scope_info = _discover_scope_info()
+    view, source, genre, limit = _discover_normalize_params(view, source, genre, limit)
+    key = _discover_entry_key(scope_info["scope_id"], view, source, genre, limit)
+    now = _discover_now()
+
+    with _discover_store_lock:
+        entry = _discover_entries.get(key)
+        if entry is None:
+            entry = {
+                "schema": 1,
+                "key": key,
+                "scope_id": scope_info["scope_id"],
+                "abs_scope": scope_info["abs_scope"],
+                "enabled_sources": list(scope_info["enabled"]),
+                "variant": {"view": view, "source": source, "genre": genre if view == "genre" else "", "limit": limit},
+                "raw_shelves": [],
+                "errors": {},
+                "owned_checked": False,
+                "owned_stale": False,
+                "updated_at": None,
+                "last_error": None,
+                "consecutive_failures": 0,
+                "next_retry_at": 0.0,
+                "last_accessed_at": round(float(now), 3),
+            }
+            _discover_entries[key] = entry
+        else:
+            entry["last_accessed_at"] = round(float(now), 3)
+
+        has_good = entry.get("updated_at") is not None
+        age_stale = (not has_good) or ((now - float(entry["updated_at"])) >= DISCOVER_SNAPSHOT_TTL)
+        owned_stale = bool(entry.get("owned_stale"))
+        is_stale = age_stale or owned_stale
+        next_retry_at = float(entry.get("next_retry_at") or 0.0)
+
+        if refresh:
+            _discover_schedule_refresh_locked(
+                key, scope_info, view, source, genre, limit, mode="full", force_upstream=True,
+            )
+        elif is_stale and now >= next_retry_at:
+            if owned_stale and not age_stale and has_good:
+                _discover_schedule_refresh_locked(
+                    key, scope_info, view, source, genre, limit, mode="owned", force_upstream=False,
+                )
+            else:
+                _discover_schedule_refresh_locked(
+                    key, scope_info, view, source, genre, limit, mode="full", force_upstream=has_good,
+                )
+
+        is_refreshing = key in _discover_inflight
+        return _discover_project_response(entry, view, source, genre, scope_info, show_owned, now, is_refreshing)
+
+
+def discover_wait_inflight(timeout=10.0):
+    """Wait until all currently in-flight Discover background builds complete (helper for tests)."""
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        with _discover_store_lock:
+            events = [v["done_ev"] for v in _discover_inflight.values()]
+        if not events:
+            return True
+        rem = max(0.01, deadline - time.monotonic())
+        events[0].wait(min(0.1, rem))
+    return False
+
+
+def _discover_on_owned_invalidated():
+    """Mark ABS-scoped Discover snapshots for owned recheck without emptying healthy shelves."""
+    _discover_ensure_loaded()
+    scope_info = _discover_scope_info()
+    if not scope_info.get("abs_enabled"):
+        return
+    with _discover_store_lock:
+        for entry in _discover_entries.values():
+            if entry.get("abs_scope") == scope_info["abs_scope"] and entry.get("updated_at") is not None:
+                entry["owned_stale"] = True
+                entry["next_retry_at"] = 0.0
+
+
+def discover_run_due_refreshes(now=None, include_default=True):
+    """Schedule background refreshes for default overview and stale observed variants in current scope."""
+    _discover_ensure_loaded()
+    scope_info = _discover_scope_info()
+    now_t = float(_discover_now() if now is None else now)
+    scheduled = []
+
+    with _discover_store_lock:
+        candidates = []
+        if include_default:
+            def_key = _discover_entry_key(scope_info["scope_id"], "overview", "all", "", None)
+            candidates.append((def_key, "overview", "all", "", None))
+
+        observed = []
+        for k, entry in _discover_entries.items():
+            if entry.get("scope_id") != scope_info["scope_id"]:
+                continue
+            v = entry.get("variant") or {}
+            last_acc = float(entry.get("last_accessed_at") or entry.get("updated_at") or 0.0)
+            if (now_t - last_acc) <= DISCOVER_OBSERVED_MAX_AGE:
+                observed.append((last_acc, k, v))
+        observed.sort(key=lambda x: x[0], reverse=True)
+        seen_keys = {c[0] for c in candidates}
+        for _, k, v in observed[:DISCOVER_OBSERVED_PREWARM_CAP]:
+            if k not in seen_keys:
+                seen_keys.add(k)
+                candidates.append((k, v.get("view", "overview"), v.get("source", "all"), v.get("genre", ""), v.get("limit")))
+
+        for k, view, source, genre, limit in candidates:
+            entry = _discover_entries.get(k)
+            has_good = bool(entry and entry.get("updated_at") is not None)
+            age_stale = (not has_good) or ((now_t - float(entry["updated_at"])) >= DISCOVER_SNAPSHOT_TTL)
+            owned_stale = bool(entry and entry.get("owned_stale"))
+            next_retry_at = float((entry or {}).get("next_retry_at") or 0.0)
+            if not (age_stale or owned_stale):
+                continue
+            if now_t < next_retry_at:
+                continue
+            if entry is None:
+                _discover_entries[k] = {
+                    "schema": 1,
+                    "key": k,
+                    "scope_id": scope_info["scope_id"],
+                    "abs_scope": scope_info["abs_scope"],
+                    "enabled_sources": list(scope_info["enabled"]),
+                    "variant": {"view": view, "source": source, "genre": genre if view == "genre" else "", "limit": limit},
+                    "raw_shelves": [],
+                    "errors": {},
+                    "owned_checked": False,
+                    "owned_stale": False,
+                    "updated_at": None,
+                    "last_error": None,
+                    "consecutive_failures": 0,
+                    "next_retry_at": 0.0,
+                    "last_accessed_at": round(now_t, 3),
+                }
+            mode = "owned" if (owned_stale and not age_stale and has_good) else "full"
+            if _discover_schedule_refresh_locked(
+                k, scope_info, view, source, genre, limit, mode=mode, force_upstream=(mode == "full" and has_good),
+            ):
+                scheduled.append(k)
+    return scheduled
+
+
+def start_discover_background():
+    """Start startup prewarm and daily 24h Discover refresh worker thread."""
+    global _discover_sched_thread
+    _discover_ensure_loaded()
+    discover_run_due_refreshes(include_default=True)
+    with _discover_store_lock:
+        if _discover_sched_thread is not None and _discover_sched_thread.is_alive():
+            return _discover_sched_thread
+        _discover_sched_stop.clear()
+
+        def _loop():
+            while not _discover_sched_stop.wait(DISCOVER_SCHEDULER_TICK):
+                try:
+                    discover_run_due_refreshes(include_default=True)
+                except Exception as e:
+                    logging.warning("Discover daily worker error: %s", _sanitize_public_error(e))
+
+        _discover_sched_thread = threading.Thread(target=_loop, name="reverb-discover-daily", daemon=True)
+        _discover_sched_thread.start()
+        return _discover_sched_thread
+
+
+def stop_discover_background():
+    _discover_sched_stop.set()
 
 
 # ---------------------------------------------------------------------------
@@ -7098,8 +8007,19 @@ def is_audiobook_candidate(book):
     return not any(_non_audiobook_text(name) for name in names)
 
 
+def _is_placeholder_book_record(rec, id):
+    if not isinstance(rec, dict):
+        return False
+    return (
+        not rec.get("audio_url")
+        and not rec.get("chapter_urls")
+        and str(rec.get("title") or "") == str(id)
+        and str(rec.get("author") or "") in ("", "Unknown Author")
+    )
+
+
 def find_book_record(source, id):
-    """Full book record for a search result, by source and id."""
+    """Full book record for a search result or persisted Discover item, by source and id."""
     getters = {
         "fullaudiobooks": get_fullaudiobooks_book, "audioblive": get_audioblive_book,
         "goldenaudiobooks": get_goldenaudiobooks_book, "librivox": get_librivox_book,
@@ -7110,7 +8030,24 @@ def find_book_record(source, id):
     fn = getters.get(str(source or ""))
     if not fn:
         raise LibraryError("Unknown source")
-    b = fn(id)
+    persisted = _discover_record_get(source, id)
+    b = None
+    err = None
+    try:
+        b = fn(id)
+    except Exception as e:
+        err = e
+    if _is_placeholder_book_record(b, id) and persisted is not None:
+        b = None
+    if b is None and persisted is not None:
+        b = dict(persisted)
+    elif isinstance(b, dict) and isinstance(persisted, dict):
+        for k in ("title", "author", "narrator", "duration_sec", "cover_url", "audio_url",
+                  "chapter_urls", "language", "category", "description"):
+            if not b.get(k) and persisted.get(k):
+                b[k] = persisted[k]
+    if b is None and err is not None:
+        raise err
     if isinstance(b, dict):
         if not is_audiobook_candidate(b):
             raise LibraryError("This result is a video or ebook, not an audiobook.")
@@ -7241,9 +8178,17 @@ def owned_index(refresh=False):
             return c["index"] if c["key"] == key else None
 
 
-def owned_invalidate():
+_orig_owned_index = owned_index
+
+
+def owned_invalidate(mark_discover=True):
     with _owned_lock:
         _owned_cache["at"] = 0.0
+    if mark_discover:
+        try:
+            _discover_on_owned_invalidated()
+        except Exception:
+            pass
 
 
 def is_owned(book, index):
@@ -7309,7 +8254,429 @@ def server_info(key_meta=None):
         "audiobookshelf": bool(abs_cfg.get("enabled") and abs_cfg.get("url") and abs_cfg.get("apiKey")),
         "torbox": bool((s.get("torbox") or {}).get("enabled") and (s.get("torbox") or {}).get("apiKey")),
         "key_name": (key_meta or {}).get("name", ""),
+        "capabilities": {"progressive_search": True},
     }
+
+
+# ---------------------------------------------------------------------------
+# Progressive multi-source search jobs (bounded executor, admission, TTL)
+# ---------------------------------------------------------------------------
+
+SEARCH_JOB_MAX_WORKERS = 12
+SEARCH_JOB_MAX_ACTIVE_PER_OWNER = 4
+SEARCH_JOB_MAX_ACTIVE_GLOBAL = 16
+SEARCH_JOB_MAX_RETAINED_PER_OWNER = 16
+SEARCH_JOB_MAX_RETAINED_GLOBAL = 64
+SEARCH_JOB_DEADLINE_SEC = 45.0
+SEARCH_JOB_TTL_SEC = 180.0
+
+_SEARCH_SOURCE_ORDER = {
+    "fullaudiobooks": 0, "goldenaudiobooks": 1, "librivox": 2, "irc": 3,
+    "knaben": 6, "limetorrents": 7, "audiobookbay": 10, "piratebay": 11, "magnet": 12,
+}
+
+_search_jobs_lock = threading.RLock()
+_search_jobs = {}  # search_id -> _SearchJob
+_search_pool = None
+_search_pool_lock = threading.Lock()
+_search_owned_pool = None
+_search_owned_lock = threading.Lock()
+_search_owned_inflight = set()  # abs_key strings currently refreshing
+
+
+class SearchJobError(Exception):
+    def __init__(self, message, status=400, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _search_now():
+    return time.monotonic()
+
+
+def _get_search_pool():
+    global _search_pool
+    with _search_pool_lock:
+        if _search_pool is None:
+            _search_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=SEARCH_JOB_MAX_WORKERS,
+                thread_name_prefix="reverb-search",
+            )
+        return _search_pool
+
+
+def _get_search_owned_pool():
+    global _search_owned_pool
+    with _search_owned_lock:
+        if _search_owned_pool is None:
+            _search_owned_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="reverb-search-owned",
+            )
+        return _search_owned_pool
+
+
+def _owned_index_cached_only():
+    """Non-blocking owned-index check for progressive search.
+
+    Returns (index_or_None, should_refresh_bg, abs_key).
+    Never performs blocking Audiobookshelf HTTP or invokes slow mocks synchronously.
+    """
+    cfg = get_settings().get("audiobookshelf") or {}
+    abs_enabled = bool(cfg.get("enabled") and cfg.get("url") and cfg.get("apiKey"))
+    key = "%s|%s" % (cfg.get("url"), cfg.get("libraryId") or "") if abs_enabled else ""
+    if owned_index is not _orig_owned_index:
+        return None, True, key or "__patched__"
+    if not abs_enabled:
+        return None, False, ""
+    now = time.time()
+    with _owned_lock:
+        c = _owned_cache
+        if c["index"] is not None and c["key"] == key and c["at"] > 0 and (now - c["at"]) < _OWNED_TTL:
+            return c["index"], False, key
+    return None, True, key
+
+
+def _search_schedule_owned_bg(abs_key):
+    if not abs_key:
+        return
+    with _search_owned_lock:
+        if abs_key in _search_owned_inflight:
+            return
+        _search_owned_inflight.add(abs_key)
+
+    def _run():
+        try:
+            idx = owned_index()
+            if idx is not None:
+                with _search_jobs_lock:
+                    for job in list(_search_jobs.values()):
+                        if job.canceled or job.abs_key != abs_key:
+                            continue
+                        for b in job.books_by_key.values():
+                            b["in_library"] = bool(is_owned(b, idx))
+                        job.books = sorted(
+                            job.books_by_key.values(),
+                            key=lambda x: (
+                                _SEARCH_SOURCE_ORDER.get(x["source"], 9),
+                                str(x.get("title") or "").lower(),
+                                str(x.get("source_id") or ""),
+                            ),
+                        )
+        except Exception:
+            pass
+        finally:
+            with _search_owned_lock:
+                _search_owned_inflight.discard(abs_key)
+
+    try:
+        _get_search_owned_pool().submit(_run)
+    except Exception:
+        with _search_owned_lock:
+            _search_owned_inflight.discard(abs_key)
+
+
+class _SearchJob:
+    def __init__(self, search_id, owner_id, q, source, pending_sources, torbox_badges, abs_key, created_at, deadline_at):
+        self.search_id = search_id
+        self.owner_id = owner_id
+        self.q = q
+        self.source = source
+        self.pending_sources = list(pending_sources)
+        self.completed_sources = []
+        self.books_by_key = {}
+        self.books = []
+        self.errors = {}
+        self.done = (len(self.pending_sources) == 0)
+        self.canceled = False
+        self.timed_out = False
+        self.torbox_badges = bool(torbox_badges)
+        self.abs_key = abs_key
+        self.created_at = created_at
+        self.deadline_at = deadline_at
+        self.finished_at = created_at if self.done else None
+        self.futures = []
+
+    def snapshot(self):
+        return {
+            "search_id": self.search_id,
+            "books": [dict(b) for b in self.books],
+            "errors": dict(self.errors),
+            "pending_sources": list(self.pending_sources),
+            "completed_sources": list(self.completed_sources),
+            "done": bool(self.done),
+            "torbox_badges": bool(self.torbox_badges),
+        }
+
+
+def _search_enforce_deadline_locked(job, now):
+    if not job.done and now >= job.deadline_at:
+        job.timed_out = True
+        job.done = True
+        job.finished_at = job.deadline_at
+        for src in list(job.pending_sources):
+            job.errors.setdefault(src, "Search timed out")
+        job.pending_sources = []
+        for fut in job.futures:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+
+
+def _search_jobs_cleanup_locked(now):
+    expired = []
+    for sid, job in list(_search_jobs.items()):
+        _search_enforce_deadline_locked(job, now)
+        if job.done and job.finished_at is not None and (now - job.finished_at) >= SEARCH_JOB_TTL_SEC:
+            expired.append(sid)
+    for sid in expired:
+        _search_jobs.pop(sid, None)
+
+
+def _search_jobs_evict_completed_locked(owner_id=None):
+    """Evict the oldest completed job (optionally scoped to owner_id). Returns True if one was evicted."""
+    candidates = [
+        (sid, j) for sid, j in _search_jobs.items()
+        if j.done and (owner_id is None or j.owner_id == owner_id)
+    ]
+    if not candidates:
+        return False
+    candidates.sort(key=lambda kv: (kv[1].finished_at or kv[1].created_at, kv[1].created_at))
+    _search_jobs.pop(candidates[0][0], None)
+    return True
+
+
+def _search_jobs_revoke_owner(owner_id):
+    """Cancel and purge all progressive search jobs belonging to a revoked access key."""
+    now = _search_now()
+    with _search_jobs_lock:
+        to_drop = [sid for sid, job in _search_jobs.items() if job.owner_id == owner_id]
+        for sid in to_drop:
+            job = _search_jobs.pop(sid, None)
+            if job:
+                job.canceled = True
+                if not job.done:
+                    job.done = True
+                    job.pending_sources = []
+                    job.finished_at = now
+                for fut in job.futures:
+                    try:
+                        fut.cancel()
+                    except Exception:
+                        pass
+
+
+def _search_jobs_reset_state():
+    """Clear progressive search jobs (test helper)."""
+    with _search_jobs_lock:
+        for job in list(_search_jobs.values()):
+            job.canceled = True
+            job.done = True
+            job.pending_sources = []
+            for fut in job.futures:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+        _search_jobs.clear()
+    with _search_owned_lock:
+        _search_owned_inflight.clear()
+
+
+def _build_progressive_search_tasks(q, source, s):
+    src_cfg = s.get("sources") or {}
+    tasks = {}
+    if (source in ("all", "fullaudiobooks")) and src_cfg.get("fullaudiobooks"):
+        tasks["fullaudiobooks"] = lambda: search_fullaudiobooks(q, 20)
+    if (source in ("all", "goldenaudiobooks")) and src_cfg.get("goldenaudiobooks"):
+        tasks["goldenaudiobooks"] = lambda: search_goldenaudiobooks(q, 20)
+    if (source in ("all", "librivox")) and src_cfg.get("librivox"):
+        tasks["librivox"] = lambda: search_librivox(q, 20)
+    if (source in ("all", "irc")) and src_cfg.get("irc"):
+        tasks["irc"] = lambda: search_irc(q, 25)
+    if (source in ("all", "magnet")) and q.startswith("magnet:?"):
+        tasks["magnet"] = lambda: search_magnet(q, 1)
+    if (source in ("all", "knaben")) and src_cfg.get("knaben"):
+        tasks["knaben"] = lambda: search_knaben(q, 20)
+    if (source in ("all", "limetorrents")) and src_cfg.get("limetorrents"):
+        tasks["limetorrents"] = lambda: search_limetorrents(q, 20)
+    if (source in ("all", "audiobookbay")) and src_cfg.get("audiobookbay"):
+        tasks["audiobookbay"] = lambda: search_audiobookbay(q, 20)
+    if (source in ("all", "piratebay")) and src_cfg.get("piratebay"):
+        tasks["piratebay"] = lambda: search_piratebay(q, 20)
+    return tasks
+
+
+def create_search_job(q, source="all", owner_id="anon"):
+    q = str(q or "").strip()
+    if not q:
+        raise SearchJobError("Query required", status=400)
+    source = str(source or "all").strip().lower() or "all"
+    s = get_settings()
+    tasks = _build_progressive_search_tasks(q, source, s)
+    tb = s.get("torbox") or {}
+    torbox_badges = bool(tb.get("enabled") and tb.get("apiKey") and tb.get("badge", True))
+    owned_cached, need_owned_bg, abs_key = _owned_index_cached_only()
+
+    now = _search_now()
+    with _search_jobs_lock:
+        _search_jobs_cleanup_locked(now)
+        if tasks:
+            owner_active = sum(1 for j in _search_jobs.values() if j.owner_id == owner_id and not j.done)
+            if owner_active >= SEARCH_JOB_MAX_ACTIVE_PER_OWNER:
+                raise SearchJobError(
+                    "Too many active searches. Wait or cancel an earlier search.",
+                    status=429,
+                    retry_after=2,
+                )
+            global_active = sum(1 for j in _search_jobs.values() if not j.done)
+            if global_active >= SEARCH_JOB_MAX_ACTIVE_GLOBAL:
+                raise SearchJobError(
+                    "Search queue is busy. Try again shortly.",
+                    status=503,
+                    retry_after=2,
+                )
+        while sum(1 for j in _search_jobs.values() if j.owner_id == owner_id) >= SEARCH_JOB_MAX_RETAINED_PER_OWNER:
+            if not _search_jobs_evict_completed_locked(owner_id=owner_id):
+                raise SearchJobError("Too many retained searches.", status=429, retry_after=2)
+        while len(_search_jobs) >= SEARCH_JOB_MAX_RETAINED_GLOBAL:
+            if not _search_jobs_evict_completed_locked(owner_id=None):
+                raise SearchJobError("Search queue is busy. Try again shortly.", status=503, retry_after=2)
+
+        search_id = secrets.token_hex(16)
+        while search_id in _search_jobs:
+            search_id = secrets.token_hex(16)
+        job = _SearchJob(
+            search_id=search_id,
+            owner_id=owner_id,
+            q=q,
+            source=source,
+            pending_sources=list(tasks.keys()),
+            torbox_badges=torbox_badges,
+            abs_key=abs_key,
+            created_at=now,
+            deadline_at=now + SEARCH_JOB_DEADLINE_SEC,
+        )
+        _search_jobs[search_id] = job
+        initial_snap = job.snapshot()
+
+    if tasks and need_owned_bg:
+        _search_schedule_owned_bg(abs_key)
+
+    if tasks:
+        pool = _get_search_pool()
+
+        def _run_provider(job_ref, src_name, fn):
+            with _search_jobs_lock:
+                _search_enforce_deadline_locked(job_ref, _search_now())
+                if job_ref.done or job_ref.canceled or job_ref.timed_out:
+                    return
+            results = None
+            err_msg = None
+            try:
+                results = fn()
+            except Exception as e:
+                err_msg = _sanitize_public_error(e, query=job_ref.q, default="Search failed")
+            cur_owned, _, _ = _owned_index_cached_only()
+            if cur_owned is None:
+                cur_owned = owned_cached
+            now_fin = _search_now()
+            with _search_jobs_lock:
+                _search_enforce_deadline_locked(job_ref, now_fin)
+                if job_ref.done or job_ref.canceled or job_ref.timed_out:
+                    return
+                if err_msg is not None:
+                    job_ref.errors[src_name] = err_msg
+                else:
+                    for raw in results or []:
+                        if not isinstance(raw, dict):
+                            continue
+                        if not is_audiobook_candidate(raw):
+                            continue
+                        b = dict(raw)
+                        b_src = str(b.get("source") or src_name)
+                        b_sid = str(b.get("source_id") or "")
+                        b["source"] = b_src
+                        b["source_id"] = b_sid
+                        b["in_library"] = bool(is_owned(b, cur_owned)) if cur_owned else False
+                        dk = (b_src, b_sid)
+                        if dk not in job_ref.books_by_key:
+                            job_ref.books_by_key[dk] = b
+                    job_ref.books = sorted(
+                        job_ref.books_by_key.values(),
+                        key=lambda x: (
+                            _SEARCH_SOURCE_ORDER.get(x["source"], 9),
+                            str(x.get("title") or "").lower(),
+                            str(x.get("source_id") or ""),
+                        ),
+                    )
+                if src_name in job_ref.pending_sources:
+                    job_ref.pending_sources.remove(src_name)
+                if src_name not in job_ref.completed_sources:
+                    job_ref.completed_sources.append(src_name)
+                if not job_ref.pending_sources:
+                    job_ref.done = True
+                    job_ref.finished_at = now_fin
+
+        futs = []
+        for src_name, fn in tasks.items():
+            try:
+                futs.append(pool.submit(_run_provider, job, src_name, fn))
+            except Exception as e:
+                with _search_jobs_lock:
+                    if not job.done and not job.canceled:
+                        job.errors[src_name] = _sanitize_public_error(e, query=job.q, default="Search failed")
+                        if src_name in job.pending_sources:
+                            job.pending_sources.remove(src_name)
+                        if src_name not in job.completed_sources:
+                            job.completed_sources.append(src_name)
+                        if not job.pending_sources:
+                            job.done = True
+                            job.finished_at = _search_now()
+        with _search_jobs_lock:
+            job.futures.extend(futs)
+
+    return initial_snap
+
+
+def get_search_job(search_id, owner_id="anon"):
+    now = _search_now()
+    with _search_jobs_lock:
+        _search_jobs_cleanup_locked(now)
+        job = _search_jobs.get(str(search_id or ""))
+        if not job or job.owner_id != owner_id:
+            return None
+        _search_enforce_deadline_locked(job, now)
+        if job.done and job.finished_at is not None and (now - job.finished_at) >= SEARCH_JOB_TTL_SEC:
+            _search_jobs.pop(job.search_id, None)
+            return None
+        return job.snapshot()
+
+
+def cancel_search_job(search_id, owner_id="anon"):
+    now = _search_now()
+    with _search_jobs_lock:
+        _search_jobs_cleanup_locked(now)
+        job = _search_jobs.get(str(search_id or ""))
+        if not job or job.owner_id != owner_id:
+            return None
+        _search_enforce_deadline_locked(job, now)
+        if job.done and job.finished_at is not None and (now - job.finished_at) >= SEARCH_JOB_TTL_SEC:
+            _search_jobs.pop(job.search_id, None)
+            return None
+        job.canceled = True
+        if not job.done:
+            job.done = True
+            job.pending_sources = []
+            job.finished_at = now
+        for fut in job.futures:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+        return job.snapshot()
 
 
 
@@ -7430,6 +8797,12 @@ HTML = """<!DOCTYPE html>
   .play-bar { margin-top: 14px; }
   .play-bar audio { width: 100%; }
   .discover-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .discover-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .status-line { color: var(--muted); font-size: 0.78rem; margin: 6px 0 0; }
+  .status-line .err { color: var(--red); }
+  .search-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 0.82rem; margin: 0 0 12px; }
+  .search-status.footer { margin: 14px 0 0; padding-top: 10px; border-top: 1px solid var(--border); }
+  .search-status .err { color: var(--red); }
   .discover-tabs { display: flex; gap: 6px; margin: 18px 0 12px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
   .dtab { background: transparent; border: 1px solid transparent; color: var(--muted); padding: 8px 15px; border-radius: 10px; cursor: pointer; font-size: 0.88rem; font-weight: 700; transition: 0.15s; }
   .dtab:hover { color: var(--text); background: var(--surface); }
@@ -7496,6 +8869,8 @@ const $ = (sel, root=document) => root.querySelector(sel);
 const $$ = (sel, root=document) => [...root.querySelectorAll(sel)];
 const state = {
   settings: null,
+  info: null,
+  progressiveSearch: null,
   downloads: [],
   query: '',
   source: 'all',
@@ -7544,6 +8919,8 @@ function toast(msg) {
 function route() {
   const hash = location.hash.replace(/^#/, '') || '/';
   const [path] = hash.split('?');
+  if (path !== '/' && path !== '/search') stopActiveSearch(true);
+  if (path !== '/discover') stopDiscoverPolling();
   $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.route === path));
   if (path === '/' || path === '/search') renderHome();
   else if (path === '/discover') renderDiscover();
@@ -7554,6 +8931,42 @@ function route() {
 window.addEventListener('hashchange', route);
 
 // ---------- home ----------
+let _searchReqSeq = 0;
+let _searchPollTimer = null;
+let _activeSearchId = null;
+let _searchInFlightKey = '';
+let _searchRenderedFp = '';
+let _searchTorboxAsked = new Set();
+let _searchCurrentBooks = [];
+let _searchCurrentErrors = {};
+
+async function ensureServerInfo() {
+  if (state.progressiveSearch !== null) return state.info;
+  try {
+    const info = await api('/api/info');
+    state.info = info;
+    state.progressiveSearch = !!(info && info.capabilities && info.capabilities.progressive_search);
+  } catch (e) {
+    state.progressiveSearch = false;
+  }
+  return state.info;
+}
+
+function cancelSearchJobBestEffort(searchId) {
+  if (!searchId) return;
+  api('/api/search/jobs/' + encodeURIComponent(searchId), { method: 'DELETE' }).catch(() => {});
+}
+
+function stopActiveSearch(sendDelete) {
+  clearTimeout(_searchPollTimer);
+  _searchPollTimer = null;
+  _searchReqSeq++;
+  _searchInFlightKey = '';
+  const oldId = _activeSearchId;
+  _activeSearchId = null;
+  if (sendDelete && oldId) cancelSearchJobBestEffort(oldId);
+}
+
 async function renderHome() {
   const app = $('#app');
   // A search can be linked or bookmarked: #/?q=title&source=librivox
@@ -7578,13 +8991,18 @@ async function renderHome() {
     <p class="muted">Search the catalogues you have switched on, then send a book to your library.</p>
     <div class="search-row">
       <input id="q" type="text" placeholder="Search by title or author…" value="${escapeHtml(state.query)}" autofocus>
-      <button id="doSearch">Search</button>
+      <button id="doSearch" type="button">Search</button>
     </div>
     <div class="chips" id="chips">${chips}</div>
     <div id="results"><div class="hint">${enabled.length ? 'Search a title or author above.' : 'No catalogues are switched on. Choose some in <a href="#/settings">Settings</a>.'}</div></div>`;
   $('#doSearch').onclick = () => doSearch();
-  $('#q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
-  $$('#chips .chip').forEach(c => c.onclick = () => { state.source = c.dataset.s; renderHome(); });
+  $('#q').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } });
+  $$('#chips .chip').forEach(c => c.onclick = () => {
+    if (state.source === c.dataset.s) return;
+    stopActiveSearch(true);
+    state.source = c.dataset.s;
+    renderHome();
+  });
   const q = state.query;
   if (q) doSearch(q);
 }
@@ -7594,34 +9012,224 @@ const SOURCE_NAMES = {
   knaben: 'Knaben', limetorrents: 'LimeTorrents', audiobookbay: 'AudioBook Bay', piratebay: 'The Pirate Bay'
 };
 
+function _searchErrHtml(errs) {
+  const errKeys = Object.keys(errs || {});
+  return errKeys.length
+    ? `<div class="hint" style="margin:0 0 10px;color:var(--red)">${errKeys.map(k => `${escapeHtml(sourceLabel(k))}: ${escapeHtml(errs[k])}`).join(' · ')}</div>`
+    : '';
+}
+
+function _searchStatusHtml(pending, bookCount, done, notice) {
+  const parts = [];
+  if (!done) {
+    const names = (pending || []).map(sourceLabel).join(', ');
+    parts.push(names ? `Still searching: ${escapeHtml(names)}…` : 'Searching…');
+    if (bookCount > 0) parts.push(`${bookCount} result${bookCount === 1 ? '' : 's'} so far`);
+  }
+  if (notice) parts.push(`<span class="err">${escapeHtml(notice)}</span>`);
+  if (!parts.length) return '';
+  return `<div class="search-status${bookCount > 0 ? ' footer' : ''}" id="searchStatus">${parts.join(' · ')}</div>`;
+}
+
+function renderSearchSnapshot(snap, query, seq, notice) {
+  if (seq !== _searchReqSeq) return;
+  const el = $('#results');
+  if (!el) return;
+  const books = snap.books || [];
+  const errs = snap.errors || {};
+  const pending = snap.pending_sources || [];
+  const done = !!snap.done;
+  _searchCurrentBooks = books;
+  _searchCurrentErrors = errs;
+
+  const errHtml = _searchErrHtml(errs);
+  const statusHtml = _searchStatusHtml(pending, books.length, done, notice);
+
+  if (!books.length) {
+    _searchRenderedFp = '';
+    if (!done) {
+      el.innerHTML = `${errHtml}${statusHtml || '<div class="hint">Searching…</div>'}`;
+    } else if (notice && !Object.keys(errs).length) {
+      el.innerHTML = `<div class="empty"><p>${escapeHtml(notice)}</p></div>`;
+    } else {
+      el.innerHTML = `${errHtml}${statusHtml}<div class="empty"><p>No matches found.</p><p class="hint">Try a title or author — or check another source.</p></div>`;
+    }
+    return;
+  }
+
+  const fp = JSON.stringify([books.map(b => [b.source, b.source_id, b.in_library ? 1 : 0, b.duration_sec || 0]), errs]);
+  if (fp !== _searchRenderedFp || !$('#resultsGrid')) {
+    const cachedMarks = new Set();
+    $$('#resultsGrid .card').forEach(c => {
+      const slot = c.querySelector('.tb-slot');
+      if (slot && slot.innerHTML) cachedMarks.add(c.dataset.source + ':' + c.dataset.id);
+    });
+    _searchRenderedFp = fp;
+    el.innerHTML = `${errHtml}<div class="grid" id="resultsGrid">${books.map(bookCard).join('')}</div><div id="searchStatusWrap">${statusHtml}</div>`;
+    $$('#resultsGrid .card').forEach(c => {
+      c.onclick = () => openBook(c.dataset.source, c.dataset.id);
+      if (cachedMarks.has(c.dataset.source + ':' + c.dataset.id)) {
+        const slot = c.querySelector('.tb-slot');
+        if (slot) slot.innerHTML = '<div class="stat tb-cached" title="TorBox already has this torrent, so it downloads straight away">&#9889; Cached on TorBox</div>';
+      }
+    });
+  } else {
+    const wrap = $('#searchStatusWrap');
+    if (wrap) wrap.innerHTML = statusHtml;
+  }
+
+  if (snap.torbox_badges) {
+    const freshTorrent = books.filter(b => TORBOX_SOURCES.includes(b.source) && !_searchTorboxAsked.has(b.source + ':' + b.source_id));
+    if (freshTorrent.length) {
+      freshTorrent.forEach(b => _searchTorboxAsked.add(b.source + ':' + b.source_id));
+      torboxBadges(freshTorrent, query, seq);
+    }
+  }
+}
+
+async function runLegacySearch(query, seq) {
+  try {
+    const j = await api(`/api/search?q=${encodeURIComponent(query)}&source=${encodeURIComponent(state.source)}`);
+    if (seq !== _searchReqSeq || !$('#results')) return;
+    renderSearchSnapshot({
+      books: j.books || [],
+      errors: j.errors || {},
+      pending_sources: [],
+      completed_sources: [],
+      done: true,
+      torbox_badges: !!j.torbox_badges
+    }, query, seq, '');
+  } catch (e) {
+    if (seq !== _searchReqSeq || !$('#results')) return;
+    $('#results').innerHTML = `<div class="empty"><p>Search failed: ${escapeHtml(e.message)}</p></div>`;
+  } finally {
+    if (seq === _searchReqSeq) _searchInFlightKey = '';
+  }
+}
+
 async function doSearch(q) {
   const input = $('#q');
   const query = (q !== undefined ? q : (input && input.value) || '').trim();
   if (!query) return;
+  const submitKey = query + '|' + state.source;
+  if (_searchInFlightKey === submitKey && _activeSearchId) return;
+  stopActiveSearch(true);
+  const seq = _searchReqSeq;
   state.query = query;
-  $('#results').innerHTML = '<div class="hint">Searching…</div>';
+  _searchInFlightKey = submitKey;
+  _searchRenderedFp = '';
+  _searchTorboxAsked = new Set();
+  _searchCurrentBooks = [];
+  _searchCurrentErrors = {};
+  const resultsEl = $('#results');
+  if (resultsEl) resultsEl.innerHTML = '<div class="hint">Searching…</div>';
+
+  await ensureServerInfo();
+  if (seq !== _searchReqSeq) return;
+
+  if (!state.progressiveSearch) {
+    return runLegacySearch(query, seq);
+  }
+
+  let snap;
   try {
-    const j = await api(`/api/search?q=${encodeURIComponent(query)}&source=${encodeURIComponent(state.source)}`);
-    const books = j.books || [];
-    const errs = j.errors || {};
-    const errKeys = Object.keys(errs);
-    const errHtml = errKeys.length
-      ? `<div class="hint" style="margin-bottom:10px;color:var(--red)">${errKeys.map(k => `${escapeHtml(sourceLabel(k))}: ${escapeHtml(errs[k])}`).join(' · ')}</div>`
-      : '';
-    if (!books.length) { $('#results').innerHTML = `${errHtml}<div class="empty"><p>No matches found.</p><p class="hint">Try a title or author — or check another source.</p></div>`; return; }
-    $('#results').innerHTML = `${errHtml}<div class="grid">${books.map(bookCard).join('')}</div>`;
-    $$('#results .card').forEach(c => c.onclick = () => openBook(c.dataset.source, c.dataset.id));
-    if (j.torbox_badges) torboxBadges(books, query);
-  } catch (e) { $('#results').innerHTML = `<div class="empty"><p>Search failed: ${escapeHtml(e.message)}</p></div>`; }
+    const k = authKey();
+    const headers = { 'Content-Type': 'application/json' };
+    if (k) headers['X-Reverb-Key'] = k;
+    const r = await fetch('/api/search/jobs', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ q: query, source: state.source })
+    });
+    if (seq !== _searchReqSeq) return;
+    if (r.status === 404 || r.status === 405) {
+      state.progressiveSearch = false;
+      return runLegacySearch(query, seq);
+    }
+    const j = await r.json().catch(() => null);
+    if (r.status === 401) {
+      const entered = prompt((j && j.error) || 'This Reverb server needs an access key.');
+      if (entered && entered.trim()) {
+        setAuthKey(entered.trim());
+        _searchInFlightKey = '';
+        return doSearch(query);
+      }
+      throw new Error((j && j.error) || 'Access key required');
+    }
+    if (!r.ok || !j || !j.search_id) {
+      throw new Error((j && j.error) || ('HTTP ' + r.status));
+    }
+    snap = j;
+  } catch (e) {
+    if (seq !== _searchReqSeq || !$('#results')) return;
+    _searchInFlightKey = '';
+    $('#results').innerHTML = `<div class="empty"><p>Search failed: ${escapeHtml(e.message)}</p></div>`;
+    return;
+  }
+
+  if (seq !== _searchReqSeq) {
+    cancelSearchJobBestEffort(snap.search_id);
+    return;
+  }
+
+  _activeSearchId = snap.done ? null : snap.search_id;
+  if (snap.done) _searchInFlightKey = '';
+  renderSearchSnapshot(snap, query, seq, '');
+  if (snap.done) return;
+
+  const searchId = snap.search_id;
+  const deadline = Date.now() + 120000;
+  const poll = async () => {
+    if (seq !== _searchReqSeq || _activeSearchId !== searchId) return;
+    if (Date.now() >= deadline) {
+      _activeSearchId = null;
+      _searchInFlightKey = '';
+      cancelSearchJobBestEffort(searchId);
+      renderSearchSnapshot({
+        books: _searchCurrentBooks,
+        errors: _searchCurrentErrors,
+        pending_sources: [],
+        completed_sources: [],
+        done: true,
+        torbox_badges: false
+      }, query, seq, 'Search timed out after 2 minutes; showing results received so far.');
+      return;
+    }
+    try {
+      const nextSnap = await api('/api/search/jobs/' + encodeURIComponent(searchId));
+      if (seq !== _searchReqSeq || _activeSearchId !== searchId) return;
+      renderSearchSnapshot(nextSnap, query, seq, '');
+      if (nextSnap.done) {
+        _activeSearchId = null;
+        _searchInFlightKey = '';
+        return;
+      }
+      _searchPollTimer = setTimeout(poll, 500);
+    } catch (e) {
+      if (seq !== _searchReqSeq || _activeSearchId !== searchId) return;
+      _activeSearchId = null;
+      _searchInFlightKey = '';
+      renderSearchSnapshot({
+        books: _searchCurrentBooks,
+        errors: _searchCurrentErrors,
+        pending_sources: [],
+        completed_sources: [],
+        done: true,
+        torbox_badges: false
+      }, query, seq, 'Search interrupted: ' + e.message);
+    }
+  };
+  _searchPollTimer = setTimeout(poll, 500);
 }
 
 const TORBOX_SOURCES = ['knaben', 'limetorrents', 'audiobookbay', 'piratebay', 'magnet'];
-async function torboxBadges(books, query) {
+async function torboxBadges(books, query, seq) {
   const items = books.filter(b => TORBOX_SOURCES.includes(b.source)).map(b => ({ source: b.source, source_id: b.source_id }));
   if (!items.length) return;
   let r;
   try { r = await api('/api/torbox/cached', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ items }) }); }
   catch (e) { return; }
+  if (seq !== undefined && seq !== _searchReqSeq) return;
   if (state.query !== query || !r || !r.results) return;
   r.results.forEach(x => {
     if (!x.cached) return;
@@ -7673,6 +9281,45 @@ function bookCard(b) {
 
 // ---------- discover ----------
 let _discoverReqSeq = 0;
+let _discoverPollTimer = null;
+let _discoverHasShelves = false;
+
+function stopDiscoverPolling() {
+  clearTimeout(_discoverPollTimer);
+  _discoverPollTimer = null;
+  _discoverReqSeq++;
+}
+
+function fmtDiscoverUpdated(epochSec) {
+  if (epochSec === null || epochSec === undefined) return '';
+  const ms = Number(epochSec) * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'Updated just now';
+  if (diffSec < 3600) return `Updated ${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `Updated ${Math.floor(diffSec / 3600)}h ago`;
+  return 'Updated ' + new Date(ms).toLocaleString();
+}
+
+function updateDiscoverStatus(cache, extraNotice) {
+  const statusEl = $('#discoverStatus');
+  const btn = $('#discoverRefresh');
+  const refreshing = !!(cache && cache.refreshing);
+  if (btn) {
+    btn.disabled = refreshing;
+    btn.textContent = refreshing ? 'Refreshing…' : 'Refresh';
+  }
+  if (!statusEl) return;
+  const parts = [];
+  if (cache) {
+    const upd = fmtDiscoverUpdated(cache.updated_at);
+    if (upd) parts.push(escapeHtml(upd + (cache.stale && !refreshing ? ' (stale)' : '')));
+    if (refreshing) parts.push('Refreshing in background…');
+    if (cache.last_error) parts.push(`<span class="err">${escapeHtml(cache.last_error)}</span>`);
+  }
+  if (extraNotice) parts.push(`<span class="err">${escapeHtml(extraNotice)}</span>`);
+  statusEl.innerHTML = parts.join(' · ');
+}
 
 function renderDiscoverSkeleton() {
   const cards = Array.from({ length: 6 }, () => '<div class="skel-card"></div>').join('');
@@ -7680,6 +9327,8 @@ function renderDiscoverSkeleton() {
 }
 
 async function renderDiscover(forceRefresh = false) {
+  stopDiscoverPolling();
+  _discoverHasShelves = false;
   const app = $('#app');
   const d = state.discover;
   if (!state.settings) {
@@ -7697,8 +9346,11 @@ async function renderDiscover(forceRefresh = false) {
       <div>
         <h1>Discover</h1>
         <p class="muted" style="margin:0">Popular books, new releases and genres from the catalogues you have switched on.</p>
+        <div id="discoverStatus" class="status-line"></div>
       </div>
-      <button class="btn secondary" id="discoverRefresh" style="padding:8px 14px;font-size:0.82rem">Refresh</button>
+      <div class="discover-actions">
+        <button type="button" class="btn secondary" id="discoverRefresh" aria-label="Refresh Discover" style="padding:8px 14px;font-size:0.82rem">Refresh</button>
+      </div>
     </div>
     <div class="discover-tabs" id="discoverTabs">
       <button class="dtab ${d.view === 'overview' ? 'on' : ''}" data-view="overview">Featured</button>
@@ -7710,7 +9362,7 @@ async function renderDiscover(forceRefresh = false) {
     <div id="discoverGenres" class="genre-bar" style="${d.view === 'genre' ? '' : 'display:none'}"></div>
     <div id="discoverContent">${renderDiscoverSkeleton()}</div>`;
 
-  $('#discoverRefresh').onclick = () => renderDiscover(true);
+  $('#discoverRefresh').onclick = () => triggerDiscoverRefresh();
   $$('#discoverTabs .dtab').forEach(btn => btn.onclick = () => {
     state.discover.view = btn.dataset.view;
     renderDiscover(false);
@@ -7720,18 +9372,28 @@ async function renderDiscover(forceRefresh = false) {
     renderDiscover(false);
   });
 
-  const seq = ++_discoverReqSeq;
+  const seq = _discoverReqSeq;
   if (d.view === 'genre') {
     loadDiscoverGenres(seq, forceRefresh);
   }
-  loadDiscoverShelves(seq, forceRefresh);
+  loadDiscoverShelves(seq, forceRefresh, { keepExisting: false });
+}
+
+function triggerDiscoverRefresh() {
+  stopDiscoverPolling();
+  const seq = _discoverReqSeq;
+  const d = state.discover;
+  if (d.view === 'genre') {
+    loadDiscoverGenres(seq, true);
+  }
+  loadDiscoverShelves(seq, true, { keepExisting: true });
 }
 
 async function loadDiscoverGenres(seq, forceRefresh = false) {
   const bar = $('#discoverGenres');
   if (!bar) return;
   const d = state.discover;
-  bar.innerHTML = '<span class="hint" style="margin:0">Loading genres…</span>';
+  if (!bar.children.length) bar.innerHTML = '<span class="hint" style="margin:0">Loading genres…</span>';
   try {
     const j = await api(`/api/discover/genres?source=${encodeURIComponent(d.source)}${forceRefresh ? '&refresh=1' : ''}`);
     if (seq !== _discoverReqSeq || !$('#discoverGenres')) return;
@@ -7748,16 +9410,20 @@ async function loadDiscoverGenres(seq, forceRefresh = false) {
       return `<button class="genre-chip ${on ? 'on' : ''}" data-genre="${escapeHtml(g.name)}">${escapeHtml(g.name)}${cnt}</button>`;
     }).join('');
     if (genreChanged) {
-      const nextSeq = ++_discoverReqSeq;
+      stopDiscoverPolling();
+      _discoverHasShelves = false;
+      const nextSeq = _discoverReqSeq;
       $('#discoverContent').innerHTML = renderDiscoverSkeleton();
-      loadDiscoverShelves(nextSeq, forceRefresh);
+      loadDiscoverShelves(nextSeq, false, { keepExisting: false });
     }
     $$('#discoverGenres .genre-chip').forEach(ch => ch.onclick = () => {
       state.discover.genre = ch.dataset.genre;
       $$('#discoverGenres .genre-chip').forEach(x => x.classList.toggle('on', x === ch));
-      const nextSeq = ++_discoverReqSeq;
+      stopDiscoverPolling();
+      _discoverHasShelves = false;
+      const nextSeq = _discoverReqSeq;
       $('#discoverContent').innerHTML = renderDiscoverSkeleton();
-      loadDiscoverShelves(nextSeq, false);
+      loadDiscoverShelves(nextSeq, false, { keepExisting: false });
     });
   } catch (e) {
     if (seq === _discoverReqSeq && $('#discoverGenres')) {
@@ -7766,79 +9432,125 @@ async function loadDiscoverGenres(seq, forceRefresh = false) {
   }
 }
 
-async function loadDiscoverShelves(seq, forceRefresh = false) {
+function renderDiscoverShelvesBody(j, d) {
   const el = $('#discoverContent');
   if (!el) return;
-  const d = state.discover;
-  const qs = new URLSearchParams({ view: d.view, source: d.source });
-  if (d.view === 'genre' && d.genre) qs.set('genre', d.genre);
-  if (forceRefresh) qs.set('refresh', '1');
-  try {
-    const j = await api('/api/discover?' + qs.toString());
-    if (seq !== _discoverReqSeq || !$('#discoverContent')) return;
-    const shelves = j.shelves || [];
-    const errs = j.errors || {};
-    const errKeys = Object.keys(errs);
-    const errHtml = errKeys.length
-      ? `<div class="hint" style="margin-bottom:10px;color:var(--red)">${errKeys.map(k => `${escapeHtml(sourceLabel(k))}: ${escapeHtml(errs[k])}`).join(' · ')}</div>`
-      : '';
-    if (!shelves.length) {
-      el.innerHTML = `${errHtml}<div class="empty"><p>No books found for this view.</p><p class="hint">Try another genre, provider, or enable more sources in Settings.</p></div>`;
+  const shelves = j.shelves || [];
+  const errs = j.errors || {};
+  const errKeys = Object.keys(errs);
+  const errHtml = errKeys.length
+    ? `<div class="hint" style="margin-bottom:10px;color:var(--red)">${errKeys.map(k => `${escapeHtml(sourceLabel(k))}: ${escapeHtml(errs[k])}`).join(' · ')}</div>`
+    : '';
+  const cache = j.cache || null;
+
+  if (!shelves.length) {
+    if (cache && cache.refreshing) {
+      if (!_discoverHasShelves) {
+        el.innerHTML = `${errHtml}${renderDiscoverSkeleton()}`;
+      }
       return;
     }
-
-    const useRails = (d.view === 'overview');
-    const htmlParts = shelves.map(sh => {
-      const moreBtn = useRails
-        ? `<button class="shelf-more" data-more-view="${escapeHtml(sh.view === 'trending' ? 'popular' : sh.view)}" data-more-source="${escapeHtml(sh.source)}">See all →</button>`
-        : '';
-      const cardsHtml = sh.books.map(bookCard).join('');
-      const bodyHtml = useRails
-        ? `<div class="rail-wrap">
-             <button class="rail-btn prev" type="button" aria-label="Scroll left">‹</button>
-             <div class="rail">${cardsHtml}</div>
-             <button class="rail-btn next" type="button" aria-label="Scroll right">›</button>
-           </div>`
-        : `<div class="grid">${cardsHtml}</div>`;
-      return `<section class="shelf">
-        <div class="shelf-head">
-          <div>
-            <div class="shelf-title-row">
-              <h2>${escapeHtml(sh.title)}</h2>
-              <span class="source-tag ${escapeHtml(sh.source)}">${escapeHtml(sourceLabel(sh.source))}</span>
-            </div>
-            ${sh.subtitle ? `<div class="shelf-sub">${escapeHtml(sh.subtitle)}</div>` : ''}
-          </div>
-          ${moreBtn}
-        </div>
-        ${bodyHtml}
-      </section>`;
-    });
-
-    const ircNote = j.irc_enabled && d.source === 'all'
-      ? '<div class="hint" style="margin-top:28px">Note: IRC is search-only and does not publish popularity or genre feeds — use the Search tab to query IRC bots.</div>'
-      : '';
-
-    el.innerHTML = errHtml + htmlParts.join('') + ircNote;
-    $$('#discoverContent .card').forEach(c => c.onclick = () => openBook(c.dataset.source, c.dataset.id));
-    $$('#discoverContent .shelf-more').forEach(btn => btn.onclick = () => {
-      state.discover.view = btn.dataset.moreView || 'popular';
-      state.discover.source = btn.dataset.moreSource || 'all';
-      renderDiscover(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    });
-    $$('#discoverContent .rail-wrap').forEach(wrap => {
-      const rail = $('.rail', wrap);
-      const prev = $('.rail-btn.prev', wrap);
-      const next = $('.rail-btn.next', wrap);
-      if (prev) prev.onclick = () => rail.scrollBy({ left: -540, behavior: 'smooth' });
-      if (next) next.onclick = () => rail.scrollBy({ left: 540, behavior: 'smooth' });
-    });
-  } catch (e) {
-    if (seq === _discoverReqSeq && $('#discoverContent')) {
-      el.innerHTML = `<div class="empty"><p>Discover failed: ${escapeHtml(e.message)}</p></div>`;
+    if (_discoverHasShelves && (errKeys.length || (cache && cache.last_error))) {
+      return;
     }
+    _discoverHasShelves = false;
+    el.innerHTML = `${errHtml}<div class="empty"><p>${cache && cache.last_error ? 'Could not refresh Discover right now.' : 'No books found for this view.'}</p><p class="hint">Try Refresh, another genre or provider, or enable more sources in Settings.</p></div>`;
+    return;
   }
+
+  _discoverHasShelves = true;
+  const useRails = (d.view === 'overview');
+  const htmlParts = shelves.map(sh => {
+    const moreBtn = useRails
+      ? `<button class="shelf-more" data-more-view="${escapeHtml(sh.view === 'trending' ? 'popular' : sh.view)}" data-more-source="${escapeHtml(sh.source)}">See all →</button>`
+      : '';
+    const cardsHtml = sh.books.map(bookCard).join('');
+    const bodyHtml = useRails
+      ? `<div class="rail-wrap">
+           <button class="rail-btn prev" type="button" aria-label="Scroll left">‹</button>
+           <div class="rail">${cardsHtml}</div>
+           <button class="rail-btn next" type="button" aria-label="Scroll right">›</button>
+         </div>`
+      : `<div class="grid">${cardsHtml}</div>`;
+    return `<section class="shelf">
+      <div class="shelf-head">
+        <div>
+          <div class="shelf-title-row">
+            <h2>${escapeHtml(sh.title)}</h2>
+            <span class="source-tag ${escapeHtml(sh.source)}">${escapeHtml(sourceLabel(sh.source))}</span>
+          </div>
+          ${sh.subtitle ? `<div class="shelf-sub">${escapeHtml(sh.subtitle)}</div>` : ''}
+        </div>
+        ${moreBtn}
+      </div>
+      ${bodyHtml}
+    </section>`;
+  });
+
+  const ircNote = j.irc_enabled && d.source === 'all'
+    ? '<div class="hint" style="margin-top:28px">Note: IRC is search-only and does not publish popularity or genre feeds — use the Search tab to query IRC bots.</div>'
+    : '';
+
+  el.innerHTML = errHtml + htmlParts.join('') + ircNote;
+  $$('#discoverContent .card').forEach(c => c.onclick = () => openBook(c.dataset.source, c.dataset.id));
+  $$('#discoverContent .shelf-more').forEach(btn => btn.onclick = () => {
+    state.discover.view = btn.dataset.moreView || 'popular';
+    state.discover.source = btn.dataset.moreSource || 'all';
+    renderDiscover(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  $$('#discoverContent .rail-wrap').forEach(wrap => {
+    const rail = $('.rail', wrap);
+    const prev = $('.rail-btn.prev', wrap);
+    const next = $('.rail-btn.next', wrap);
+    if (prev) prev.onclick = () => rail.scrollBy({ left: -540, behavior: 'smooth' });
+    if (next) next.onclick = () => rail.scrollBy({ left: 540, behavior: 'smooth' });
+  });
+}
+
+async function loadDiscoverShelves(seq, forceRefresh = false, opts = {}) {
+  const el = $('#discoverContent');
+  if (!el) return;
+  const d = { view: state.discover.view, source: state.discover.source, genre: state.discover.genre };
+  const buildQs = (withRefresh) => {
+    const qs = new URLSearchParams({ view: d.view, source: d.source });
+    if (d.view === 'genre' && d.genre) qs.set('genre', d.genre);
+    if (withRefresh) qs.set('refresh', '1');
+    return qs.toString();
+  };
+  if (forceRefresh) {
+    const btn = $('#discoverRefresh');
+    if (btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
+  }
+  const deadline = Date.now() + 120000;
+
+  const fetchOnce = async (withRefresh) => {
+    try {
+      const j = await api('/api/discover?' + buildQs(withRefresh));
+      if (seq !== _discoverReqSeq || !$('#discoverContent')) return;
+      const cache = j.cache || null;
+      renderDiscoverShelvesBody(j, d);
+      updateDiscoverStatus(cache, '');
+      // Legacy servers omit cache metadata: complete immediately without polling.
+      if (cache && cache.refreshing) {
+        if (Date.now() >= deadline) {
+          updateDiscoverStatus({ ...cache, refreshing: false }, 'Refresh is still running in the background; try Refresh again shortly.');
+          return;
+        }
+        _discoverPollTimer = setTimeout(() => fetchOnce(false), 2000);
+      }
+    } catch (e) {
+      if (seq !== _discoverReqSeq || !$('#discoverContent')) return;
+      if (_discoverHasShelves || opts.keepExisting) {
+        updateDiscoverStatus(null, 'Refresh failed: ' + e.message);
+      } else {
+        updateDiscoverStatus(null, 'Discover failed: ' + e.message);
+        el.innerHTML = `<div class="empty"><p>Discover failed: ${escapeHtml(e.message)}</p></div>`;
+      }
+    }
+  };
+
+  fetchOnce(!!forceRefresh);
 }
 
 async function openBook(source, id) {
@@ -8498,6 +10210,11 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return route
 
+    def _search_owner_id(self):
+        if self._key_meta and self._key_meta.get("id"):
+            return "key:" + str(self._key_meta["id"])
+        return "anon"
+
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
@@ -8617,6 +10334,12 @@ class Handler(BaseHTTPRequestHandler):
             tb = s.get("torbox") or {}
             return self._send_json({"books": books, "errors": errors,
                                     "torbox_badges": bool(tb.get("enabled") and tb.get("apiKey") and tb.get("badge", True))})
+        m = re.match(r"^/api/search/jobs/([a-f0-9]{16,64})$", route)
+        if m:
+            snap = get_search_job(m.group(1), owner_id=self._search_owner_id())
+            if not snap:
+                return self._send_json({"error": "Not found"}, 404)
+            return self._send_json(snap)
         if route == "/api/cover":
             src = get("src").strip()
             if not src or not src.startswith("http"):
@@ -8648,8 +10371,8 @@ class Handler(BaseHTTPRequestHandler):
             if limit is not None:
                 limit = max(4, min(48, limit))
             return self._send_json(
-                build_discover_response(view=view, source=source, genre=genre, limit=limit, refresh=refresh,
-                                        show_owned=get("owned", "") == "show")
+                get_discover_response(view=view, source=source, genre=genre, limit=limit, refresh=refresh,
+                                      show_owned=get("owned", "") == "show")
             )
         if route == "/api/discover/genres":
             source = get("source", "all").strip().lower() or "all"
@@ -8709,6 +10432,22 @@ class Handler(BaseHTTPRequestHandler):
         if route is None:
             return
 
+        if route == "/api/search/jobs":
+            body = self._read_body()
+            if not isinstance(body, dict):
+                return self._send_json({"error": "Invalid JSON body"}, 400)
+            q = body.get("q")
+            source = body.get("source", "all")
+            if not isinstance(q, str) or not q.strip():
+                return self._send_json({"error": "Query required"}, 400)
+            if source is not None and not isinstance(source, str):
+                source = str(source)
+            try:
+                snap = create_search_job(q, source or "all", owner_id=self._search_owner_id())
+            except SearchJobError as e:
+                extra = {"Retry-After": str(e.retry_after)} if e.retry_after else None
+                return self._send_json({"error": str(e)}, e.status, extra_headers=extra)
+            return self._send_json(snap, status=202)
         if route == "/api/search":
             # also support POST with {query, source}
             body = self._read_body()
@@ -8776,8 +10515,7 @@ class Handler(BaseHTTPRequestHandler):
                     rec = find_book_record(body["source"], body["source_id"])
                 except LibraryError as e:
                     return self._send_json({"error": str(e)}, e.status)
-                placeholder = rec and not rec.get("audio_url") and not rec.get("chapter_urls") \
-                    and str(rec.get("title")) == str(body["source_id"])
+                placeholder = _is_placeholder_book_record(rec, body["source_id"])
                 if not rec or placeholder:
                     return self._send_json({"error": "That search result has expired. Search again."}, 404)
                 body = {**rec, **{k: v for k, v in body.items() if v not in (None, "")}}
@@ -8800,8 +10538,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"id": d["id"], "status": cur.get("status", "queued"), "already_active": not started})
         if route == "/api/settings":
             body = self._read_body()
+            prev_scope = _discover_scope_info()
             set_settings(body)
-            owned_invalidate()
+            new_scope = _discover_scope_info()
+            owned_invalidate(mark_discover=(prev_scope["abs_scope"] != new_scope["abs_scope"]))
+            if prev_scope["scope_id"] != new_scope["scope_id"]:
+                try:
+                    discover_run_due_refreshes(include_default=True)
+                except Exception:
+                    pass
             return self._send_json(public_settings())
         if route in ("/api/update/install", "/api/update/rollback"):
             body = self._read_body()
@@ -8857,6 +10602,12 @@ class Handler(BaseHTTPRequestHandler):
         route = self._gate(url.path)
         if route is None:
             return
+        m = re.match(r"^/api/search/jobs/([a-f0-9]{16,64})$", route)
+        if m:
+            snap = cancel_search_job(m.group(1), owner_id=self._search_owner_id())
+            if not snap:
+                return self._send_json({"error": "Not found"}, 404)
+            return self._send_json(snap)
         m = re.match(r"^/api/keys/([a-f0-9]{6,32})$", route)
         if m:
             if auth_required() and len(list_access_keys()) <= 1:
@@ -8937,6 +10688,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     maybe_hand_over_to_update()
     init_db()
+    start_discover_background()
     resumed = resume_pending_downloads()
     if resumed:
         logging.info("Resuming %d interrupted/queued download(s) from previous run", len(resumed))

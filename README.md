@@ -17,8 +17,8 @@ converts it to a chaptered M4B and files it as `Author/Title/` in the folder you
 
 ## Features
 
-- **Discover.** Popular, trending and new books and genre shelves from the catalogues you have switched on.
-- **Search** across every enabled catalogue at once, with size, running time and (for torrents) seeders and leechers.
+- **Discover.** Popular, trending and new books and genre shelves from the catalogues you have switched on, backed by a durable daily cache that prewarms on startup and refreshes automatically in the background without slow page loads.
+- **Progressive search** across every enabled catalogue at once — faster catalogues appear immediately while slower ones finish, with size, running time and (for torrents) seeders and leechers.
 - **Download queue** with live progress, resumable transfers, automatic restart recovery, manual Retry, and a built-in torrent client (aria2) that never seeds.
 - **TorBox** (optional). Send torrents through your [TorBox](https://torbox.app/) account instead of the built-in client, and see which search results TorBox already has cached.
 - **Converts to M4B** with chapters, cover art and title/author tags, or keeps MP3 if you prefer.
@@ -321,9 +321,10 @@ queue downloads, read the queue and use the library file actions; it cannot read
 
 | Call | Purpose |
 | --- | --- |
-| `GET /api/client/info` | Server name, version, library folder, enabled catalogues, whether TorBox is on |
-| `GET /api/client/search?q=&source=` | Search (`source=all` or a catalogue id) |
-| `GET /api/client/discover?view=overview\|popular\|new\|trending\|genre&genre=` | Discover shelves |
+| `GET /api/client/info` | Server name, version, library folder, enabled catalogues, whether TorBox is on, and `capabilities` (including `progressive_search`) |
+| `POST /api/client/search/jobs` `{q, source?}` | Start a progressive multi-source search job (`202 Accepted` snapshot); poll `GET /api/client/search/jobs/<id>` and cancel with `DELETE /api/client/search/jobs/<id>` |
+| `GET /api/client/search?q=&source=` | Legacy blocking search (`source=all` or a catalogue id) |
+| `GET /api/client/discover?view=overview\|popular\|new\|trending\|genre&genre=` | Discover shelves served from durable daily cache (`refresh=1` triggers a coalesced background rebuild; response includes `cache` metadata) |
 | `POST /api/client/downloads` `{source, source_id, format?}` | Queue a search result |
 | `GET /api/client/downloads` | The queue, with status and progress |
 | `GET /api/client/library`, `POST /api/client/library/rename\|split\|delete` | Books on the server and file actions |
