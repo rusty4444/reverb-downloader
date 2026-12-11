@@ -25,7 +25,7 @@ converts it to a chaptered M4B and files it as `Author/Title/` in the folder you
 - **Tidy library.** Books are saved as `Author/Title/`. A download that turns out to hold several books is split into one folder per book.
 - **Audiobookshelf integration** (optional). Finished books are picked up and matched automatically, books you already own are left out of Discover, and search results you already have are marked "In your library".
 - **Library file actions.** Rename and move a book's folder, split a collection, or delete a book.
-- **Access keys and an app API**, so a phone app can use your server. [Yarn](https://samrusselltech.net/apps/yarn/) support is coming soon.
+- **Access keys and an app API**, so compatible phone apps can search, queue and cancel downloads on your server. See [Using it from an app](#using-it-from-an-app).
 - **In-app updates.** Reverb checks this repository's GitHub releases, shows the changelog when a new version is out and can install it for you.
 - **Works behind a filtering DNS.** Falls back to DNS-over-HTTPS when a catalogue's address is blocked locally.
 
@@ -331,8 +331,12 @@ queue downloads, read the queue and use the library file actions; it cannot read
 | `GET /api/client/library`, `POST /api/client/library/rename\|split\|delete` | Books on the server and file actions |
 | `POST /api/client/torbox/cached` `{items: [{source, source_id}]}` | Which torrent results TorBox has cached (`cached`: true, false, or null when unknown). Search returns `torbox_badges: true` when this is worth asking |
 
-[Yarn](https://samrusselltech.net/apps/yarn/), an audiobook player for Audiobookshelf, local files and LibriVox, is
-gaining a Reverb connection (coming soon): browse Discover, search and send a book to your server from your phone.
+Clients such as [Yarn](https://samrusselltech.net/apps/yarn/) use this API rather than running the downloader on your phone.
+Available app controls depend on the client build and server capabilities. Check `GET /api/client/info` before offering
+progressive search (`capabilities.progressive_search`, Reverb 0.5.4+) or download cancellation
+(`capabilities.cancel_download`, Reverb 0.5.5+). Older servers may omit these flags: fall back to the blocking search
+endpoint and hide Cancel when unsupported. Cancelling a search job stops that search; cancelling a download discards
+its partial files and leaves a queue row that can be retried from scratch.
 
 ## Security
 
