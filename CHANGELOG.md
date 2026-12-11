@@ -1,5 +1,11 @@
 # Changelog
 
+This file covers 0.5.4 onwards. For 0.5.3 and earlier, see the
+[GitHub release history](https://github.com/rusty4444/reverb-downloader/releases), including
+[0.5.3](https://github.com/rusty4444/reverb-downloader/releases/tag/v0.5.3),
+[0.5.2](https://github.com/rusty4444/reverb-downloader/releases/tag/v0.5.2) and
+[0.5.1](https://github.com/rusty4444/reverb-downloader/releases/tag/v0.5.1).
+
 ## 0.5.5
 
 ### New
