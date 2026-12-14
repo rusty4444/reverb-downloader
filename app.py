@@ -10853,7 +10853,37 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _cross_site(self):
+        """True for a browser request sent by another site's page.
+
+        With "require a key" off (the default), any web page the user opens
+        could otherwise POST a text/plain JSON body to this server, which
+        needs no CORS preflight, and change settings or queue downloads.
+        Non-browser clients send neither header and are not affected.
+        """
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site:
+            # Modern browsers always send this; it stays right behind a reverse
+            # proxy that rewrites Host, so trust it when present.
+            return fetch_site == "cross-site"
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return False
+        if origin == "null":
+            return True
+        netloc = urllib.parse.urlparse(origin).netloc.lower()
+        hosts = {(self.headers.get(h) or "").strip().lower() for h in ("Host", "X-Forwarded-Host")}
+        return not netloc or netloc not in hosts
+
+    def _refuse_cross_site(self):
+        if self._cross_site():
+            self._send_json({"error": "Cross-site request refused"}, 403)
+            return True
+        return False
+
     def do_POST(self):
+        if self._refuse_cross_site():
+            return
         try:
             self._route_post()
         except Exception as e:
@@ -10864,6 +10894,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_DELETE(self):
+        if self._refuse_cross_site():
+            return
         try:
             self._route_delete()
         except Exception as e:

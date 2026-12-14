@@ -344,6 +344,8 @@ its partial files and leaves a queue row that can be retried from scratch.
   authenticating reverse proxy if you need it away from home.
 - Out of the box the web page needs no login, so anyone on your network can use it. Turn on
   **Settings → Access keys → Require an access key for this web page too** to require a key for everything.
+- Reverb refuses changes (POST and DELETE requests) sent by another website's page, so a site you visit can't change
+  your settings or queue downloads on your server, even with no key required.
 - Only a hash of each access key is stored. Revoke a key in Settings and it stops working at once.
 - "Delete" in the library file actions permanently deletes files from your library.
 

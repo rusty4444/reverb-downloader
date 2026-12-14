@@ -91,6 +91,39 @@ class MediaFilterTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_cross_site_writes_refused(self):
+        server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host = "127.0.0.1:%d" % server.server_port
+        base = "http://" + host
+        body = json.dumps(record()).encode()
+        try:
+            with patch.object(app, "auth_required", return_value=False), patch.object(app, "create_download") as create:
+                cases = [
+                    ("POST", {"Origin": "https://evil.example", "Content-Type": "text/plain"}),
+                    ("POST", {"Origin": "null"}),
+                    ("POST", {"Sec-Fetch-Site": "cross-site"}),
+                    ("DELETE", {"Origin": "https://evil.example"}),
+                ]
+                for method, headers in cases:
+                    with self.subTest(method=method, headers=headers):
+                        req = urllib.request.Request(base + "/api/downloads", data=body if method == "POST" else None, headers=headers, method=method)
+                        with self.assertRaises(urllib.error.HTTPError) as caught:
+                            urllib.request.urlopen(req)
+                        self.assertEqual(caught.exception.code, 403)
+                create.assert_not_called()
+                for headers in ({}, {"Origin": base}, {"Sec-Fetch-Site": "same-origin", "Origin": "https://reverb.example"}, {"Origin": "https://reverb.example", "X-Forwarded-Host": "reverb.example"}):
+                    with self.subTest(headers=headers):
+                        req = urllib.request.Request(base + "/api/search/jobs", data=b"{}", headers={"Content-Type": "application/json", **headers}, method="POST")
+                        with self.assertRaises(urllib.error.HTTPError) as caught:
+                            urllib.request.urlopen(req)
+                        self.assertNotEqual(caught.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
 
 if __name__ == "__main__":
     unittest.main()
